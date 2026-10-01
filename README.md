@@ -135,3 +135,8 @@ source .venv/bin/activate
 - **Virtual Environments:** The `.venv/` folder contains local binaries and machine-specific cache files. It is strictly banned from source tracking via `.gitignore`.
 - **Lock Files:** You **MUST** commit both `pyproject.toml` and `uv.lock` changes to your branch.
 - **Patient & Training Datasets:** To respect privacy guidelines and repository size constraints, all `.csv`, `.xlsx`, and binary `.pkl` pipeline export files are excluded from tracking. Ensure your training data is stored safely inside your local directory structure without committing it.
+
+## Setting up data import:
+1) create a data folder
+2) download the Raw dataset as zip at https://www.kaggle.com/datasets/cdc/behavioral-risk-factor-surveillance-system
+3) unzip the file under the data file created

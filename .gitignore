@@ -223,3 +223,7 @@ __marimo__/
 *.xlsx
 *.parquet
 *.pkl
+
+
+#data
+data/*
