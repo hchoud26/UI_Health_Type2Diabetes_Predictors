@@ -136,7 +136,20 @@ source .venv/bin/activate
 - **Lock Files:** You **MUST** commit both `pyproject.toml` and `uv.lock` changes to your branch.
 - **Patient & Training Datasets:** To respect privacy guidelines and repository size constraints, all `.csv`, `.xlsx`, and binary `.pkl` pipeline export files are excluded from tracking. Ensure your training data is stored safely inside your local directory structure without committing it.
 
-## Setting up data import:
-1) create a data folder
-2) download the Raw dataset as zip at https://www.kaggle.com/datasets/cdc/behavioral-risk-factor-surveillance-system
-3) unzip the file under the data file created
+## 📁 Dataset Setup & Local Configuration
+
+Because the BRFSS dataset is large, raw `.csv` and `.zip` files are excluded from Git tracking via `.gitignore`. Every collaborator must download and place the data locally.
+
+### 1. Download & Place Raw Data
+1. Download the BRFSS dataset from Kaggle: [Behavioral Risk Factor Surveillance System](https://www.kaggle.com/datasets/cdc/behavioral-risk-factor-surveillance-system).
+2. Create a folder named `data/` in the root directory of this repository (if it doesn't already exist).
+3. Unzip the dataset files directly into the `data/` directory:
+   ```text
+   UI_Health_Type2Diabetes_Predictors/
+   ├── data/
+   │   ├── 2015.csv (or unzipped raw files)
+   │   └── .gitkeep
+   ├── src/
+   │   └── ui_health_2026/
+   │       └── config.py
+   ...
