@@ -1,155 +1,45 @@
 # UI_Health_2026: Type 2 Diabetes Predictor
 
-This repository contains a data science pipeline and interactive UI dashboard designed to analyze and predict Type 2 Diabetes risk metrics. 
+Data science pipeline and Streamlit dashboard for analyzing and predicting Type 2 Diabetes risk. Dependencies are managed with [uv](https://docs.astral.sh/uv/) (Python 3.11). Please don't use `pip` or `conda`.
 
-To ensure identical dependencies and lightning-fast execution across all collaborator machines, this project uses **uv** by Astral as our unified environment and package coordinator.
+## Setup
 
----
-
-## 🚀 Quick Start & Installation
-
-Do not use standard `pip install` or `conda` commands. Follow the platform-specific steps below to install `uv` and spin up your environment.
-
-### 1. Install uv
-
-#### 🪟 Windows (PowerShell)
-Open a standard Windows PowerShell terminal and run:
-```powershell
-winget install --id=astral-sh.uv -e
-```
-*Note: Once installation finishes, **completely close and restart your terminal** to refresh system paths.*
-
-#### 🍏 macOS (Terminal)
-Open your terminal and use Homebrew:
+1. **Install uv**
+   - Windows: `winget install --id=astral-sh.uv -e` (then restart your terminal)
+   - macOS: `brew install uv`
+2. **Install dependencies** from the repo root:
 ```bash
-brew install uv
+   uv sync
 ```
+   This creates `.venv/` with the exact versions in `uv.lock` and downloads Python 3.11 if needed.
 
----
+## Data
 
-### 2. Project Workspace Setup
+The BRFSS data is too large for Git, so each collaborator downloads it locally:
 
-Navigate into your cloned repository directory. The tracking layout must be initialized exactly matching the repository state.
-
-#### Define the Project App Structure
-If setting up a fresh directory layout from scratch, run:
+1. Download from [Kaggle](https://www.kaggle.com/datasets/cdc/behavioral-risk-factor-surveillance-system).
+2. Unzip into `data/` at the repo root (e.g. `data/2015.csv`).
+3. Clean it:
 ```bash
-uv init --name UI_Health_2026 --app
+   uv run python src/ui_health_2026/clean_data.py
 ```
 
-#### Pin the Python Environment
-We strictly target **Python 3.11** for stable data science library optimization and model compilation:
+`.csv`, `.xlsx`, `.pkl`, and `.venv/` are gitignored. Never commit patient or training data.
+
+## Usage
+
 ```bash
-uv python pin 3.11
-```
-*(If Python 3.11 is missing from your system, `uv` automatically downloads and isolates it locally in less than 2 seconds).*
-
----
-
-### 3. Synchronize Dependencies (`uv sync`)
-
-To spin up your local virtual environment and ensure your packages match the master blueprint exactly, run:
-```bash
-uv sync
+uv run python train_model.py     # train the model
+uv run streamlit run app.py      # launch the dashboard
+uv run jupyter notebook          # browser-based notebooks
 ```
 
-**What this does behind the scenes:**
-- Creates a local, isolated, and anonymous virtual environment folder named `.venv/` inside your project root.
-- Synchronizes every framework declared in `pyproject.toml` and locked down by `uv.lock`.
-- Automatically deletes or prunes unused libraries from your environment to match upstream Git updates cleanly.
+**Notebooks in VS Code:** open the `.ipynb` → *Select Kernel* → *Python Environments* → choose `.venv (UI_Health_2026)`.
 
----
+## Adding packages
 
-### 4. Adding or Modifying Libraries
-
-If your specific development path requires adding additional analytic tools, do not edit `pyproject.toml` manually. Use the declarative `add` interface:
 ```bash
 uv add package_name
 ```
-*Example for dashboard customization and notebooks:*
-```bash
-uv add plotly jupyter
-```
-This updates the package manifest automatically, resolves background dependency matrices, and updates the `uv.lock` file instantly.
 
----
-
-## 💻 Running the Application Workflow
-
-Because `uv` operates dynamically without global environment switching hurdles, you run all application scripts or analytics interfaces cleanly through the `uv run` layer.
-
-#### To execute a baseline Python script:
-```bash
-uv run python train_model.py
-```
-
-#### To spin up the interactive Streamlit UI dashboard interface:
-```bash
-uv run streamlit run app.py
-```
-
----
-
-## 📓 Running Jupyter Notebooks & Selecting the Kernel
-
-If you are used to Conda, selecting a kernel in `uv` follows the exact same workflow—the kernel interpreter simply lives locally inside your project's `.venv/` folder.
-
-### Selecting the Kernel in VS Code (Cell-by-Cell Execution)
-1. Open your project folder in **VS Code**.
-2. Open your `.ipynb` notebook file.
-3. In the top-right corner of the notebook editor, click **Select Kernel** (it may say *No Kernel* or show a default Python version).
-4. Click **Python Environments...** from the dropdown menu.
-5. Select the interpreter labeled **`.venv (UI_Health_2026)`** or pointing directly to `.\.venv\Scripts\python.exe` (Windows) or `./.venv/bin/python` (macOS).
-
-Once selected, you can click into any individual code cell or highlight specific lines and press `Shift + Enter` to run them instantly using your isolated `uv` environment.
-
-### Running Notebooks via Terminal
-If you prefer using the browser-based Jupyter Notebook dashboard:
-```bash
-uv run jupyter notebook
-```
-`uv` automatically binds your project's local dependencies to the notebook session behind the scenes.
-
----
-
-## 🔌 Activating the Environment (Optional)
-
-You do **not** need to activate the environment to run code when using `uv run`. However, if you prefer a traditional terminal workflow where the environment prompt stays locked onto the command line, run:
-
-#### 🪟 Windows (PowerShell)
-```powershell
-.venv\Scripts\Activate.ps1
-```
-
-#### 🍏 macOS / Linux
-```bash
-source .venv/bin/activate
-```
-
-*To leave the virtual environment at any time, simply type `deactivate`.*
-
----
-
-## 🔒 Source Control & Data Integrity (`.gitignore`)
-
-- **Virtual Environments:** The `.venv/` folder contains local binaries and machine-specific cache files. It is strictly banned from source tracking via `.gitignore`.
-- **Lock Files:** You **MUST** commit both `pyproject.toml` and `uv.lock` changes to your branch.
-- **Patient & Training Datasets:** To respect privacy guidelines and repository size constraints, all `.csv`, `.xlsx`, and binary `.pkl` pipeline export files are excluded from tracking. Ensure your training data is stored safely inside your local directory structure without committing it.
-
-## 📁 Dataset Setup & Local Configuration
-
-Because the BRFSS dataset is large, raw `.csv` and `.zip` files are excluded from Git tracking via `.gitignore`. Every collaborator must download and place the data locally.
-
-### 1. Download & Place Raw Data
-1. Download the BRFSS dataset from Kaggle: [Behavioral Risk Factor Surveillance System](https://www.kaggle.com/datasets/cdc/behavioral-risk-factor-surveillance-system).
-2. Create a folder named `data/` in the root directory of this repository (if it doesn't already exist).
-3. Unzip the dataset files directly into the `data/` directory:
-   ```text
-   UI_Health_Type2Diabetes_Predictors/
-   ├── data/
-   │   ├── 2015.csv (or unzipped raw files)
-   │   └── .gitkeep
-   ├── src/
-   │   └── ui_health_2026/
-   │       └── config.py
-   ...
+Commit both `pyproject.toml` and `uv.lock` afterward.
