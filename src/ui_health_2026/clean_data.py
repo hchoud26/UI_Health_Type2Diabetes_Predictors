@@ -21,16 +21,18 @@ from ui_health_2026.config import DATA_DIR, PROCESSED_DATA_DIR
 # - Missing codes are PER COLUMN. A code that means "Refused" in one column is a real
 #   answer in another (e.g. 7 = age group 60-64, 9 = Connecticut in _STATE).
 # - Values keep their raw BRFSS coding (e.g. 1 = Yes, 2 = No). Recode in notebooks.
+# - Heart_Disease, Fruit_Consum and Veg_Consum are NOT listed here: they are built
+#   from raw columns in derive_features() below.
 FEATURES = {
     # --- Target ---------------------------------------------------------------
     # DIABETE3: 1 = Yes, 2 = Yes only during pregnancy, 3 = No, 4 = Pre-diabetes
     "Diabetes_Status": (["DIABETE3"], [7, 9]),
     # --- Metabolic / clinical ---------------------------------------------------
+    # High_BP / High_Chol were only asked in 2011, 2013, 2015 (NaN in 2012, 2014)
     "High_BP": (["_RFHYPE5"], [9]),                      # 1 = No, 2 = Yes
     "High_Chol": (["_RFCHOL", "_RFCHOL1"], [9]),         # 1 = No, 2 = Yes
     "BMI": (["_BMI5"], [9999]),                          # stored as BMI * 100
     "Stroke": (["CVDSTRK3"], [7, 9]),
-    "Heart_Disease": (["_MICHD"], []),                   # 1 = Yes (MI/CHD), 2 = No
     "Asthma": (["ASTHMA3"], [7, 9]),
     "Other_Cancer": (["CHCOCNCR"], [7, 9]),
     "Arthritis": (["HAVARTH3"], [7, 9]),
@@ -39,22 +41,20 @@ FEATURES = {
     # --- Lifestyle --------------------------------------------------------------
     "Smoker": (["SMOKE100"], [7, 9]),                    # smoked 100+ cigarettes EVER
     "Phys_Activity": (["_TOTINDA"], [9]),                # 1 = Yes, 2 = No
-    "Fruit_Consum": (["_FRTLT1", "_FRTLT1A"], [9]),
-    "Veg_Consum": (["_VEGLT1", "_VEGLT1A"], [9]),
-    "Heavy_Alcohol": (["_RFDRHV4", "_RFDRHV5"], [9]),
+    "Heavy_Alcohol": (["_RFDRHV4", "_RFDRHV5"], [9]),    # renamed in 2015
     # --- General health and access ---------------------------------------------
     "General_Health": (["GENHLTH"], [7, 9]),             # 1 = Excellent ... 5 = Poor
     "Phys_Health_Days": (["PHYSHLTH"], [77, 99]),        # 88 = none -> 0
     "Ment_Health_Days": (["MENTHLTH"], [77, 99]),        # 88 = none -> 0
-    "Diff_Walk": (["DIFFWALK"], [7, 9]),
+    "Diff_Walk": (["DIFFWALK"], [7, 9]),                 # only asked 2013-2015
     "Health_Coverage": (["HLTHPLN1"], [7, 9]),
     "Skipped_Doc_Cost": (["MEDCOST"], [7, 9]),
     # --- Demographics -----------------------------------------------------------
     "Age_Group": (["_AGEG5YR"], [14]),                   # 1 = 18-24 ... 13 = 80+
     "Sex": (["SEX"], [7, 9]),
-    "Race": (["_RACEGR3", "_RACEGR2"], [9]),
+    "Race": (["_RACEGR3", "_RACEGR2"], [9]),             # renamed 2013
     "Marital": (["MARITAL"], [9]),
-    "Employment": (["EMPLOY1", "EMPLOY"], [9]),
+    "Employment": (["EMPLOY1", "EMPLOY"], [9]),          # renamed 2013
     "Veteran": (["VETERAN3"], [7, 9]),
     "Children": (["CHILDREN"], [99]),                    # 88 = none -> 0
     "Pregnant": (["PREGNANT"], [7, 9]),
@@ -69,10 +69,52 @@ FEATURES = {
 # Columns where 88 means "none" (a real zero), not a missing value
 NONE_CODE_COLUMNS = ["Phys_Health_Days", "Ment_Health_Days", "Children"]
 
+# Raw columns loaded only to BUILD other features (dropped afterwards)
+EXTRA_RAW_COLUMNS = [
+    "CVDINFR4", "CVDCRHD4",        # heart attack, coronary heart disease (all 5 years)
+    "_FRUTSUM", "_VEGESUM",        # daily servings x 100 (2011, 2013, 2015 only)
+    "_FRTLT1", "_VEGLT1",          # only used to sanity-check the derived flags
+]
+
 
 # -----------------------------------------------------------------------------
 # 2. CLEANING FUNCTIONS
 # -----------------------------------------------------------------------------
+def servings_flag(df: pd.DataFrame, raw_col: str, clean_name: str) -> None:
+    """1 = one or more servings per day, 2 = less than once per day, NaN = not asked/missing."""
+    if raw_col not in df.columns:
+        df[clean_name] = np.nan
+        return
+    s = pd.to_numeric(df[raw_col], errors="coerce")
+    df[clean_name] = np.where(s.isna(), np.nan, np.where(s >= 100, 1, 2))
+
+
+def derive_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Builds features that have no consistently named column across years."""
+    # Heart disease (same definition as _MICHD): 1 = Yes (MI or CHD), 2 = No
+    if {"CVDINFR4", "CVDCRHD4"} <= set(df.columns):
+        mi, chd = df["CVDINFR4"], df["CVDCRHD4"]
+        hd = pd.Series(np.nan, index=df.index)
+        hd[(mi == 2) & (chd == 2)] = 2
+        hd[(mi == 1) | (chd == 1)] = 1      # "yes" wins; 7/9/blank otherwise stay NaN
+        df["Heart_Disease"] = hd
+    else:
+        df["Heart_Disease"] = np.nan
+
+    # Fruit / veg: same definition every year, built from daily servings (x100)
+    servings_flag(df, "_FRUTSUM", "Fruit_Consum")
+    servings_flag(df, "_VEGESUM", "Veg_Consum")
+
+    # Sanity check against CDC's own flag in years where it exists
+    for official, ours in [("_FRTLT1", "Fruit_Consum"), ("_VEGLT1", "Veg_Consum")]:
+        if official in df.columns:
+            valid = df[official].isin([1, 2])
+            match = (df.loc[valid, official] == df.loc[valid, ours]).mean()
+            print(f"    Check {ours} vs {official}: {match:.1%} agree (want ~100%)")
+
+    return df.drop(columns=[c for c in EXTRA_RAW_COLUMNS if c in df.columns])
+
+
 def clean_year_file(file_path: Path) -> pd.DataFrame:
     """Reads one year's CSV, keeps the configured columns, and maps missing codes to NaN."""
     print(f"--> Processing {file_path.name}...")
@@ -92,7 +134,8 @@ def clean_year_file(file_path: Path) -> pd.DataFrame:
         return pd.DataFrame()
 
     # Load only the needed columns to save memory, then use readable names
-    df = pd.read_csv(file_path, usecols=list(raw_to_clean), low_memory=False)
+    extras = [c for c in EXTRA_RAW_COLUMNS if c in header]
+    df = pd.read_csv(file_path, usecols=list(raw_to_clean) + extras, low_memory=False)
     df = df.rename(columns=raw_to_clean)
 
     # 88 = "none" is a real zero for day-count / children columns
@@ -108,6 +151,8 @@ def clean_year_file(file_path: Path) -> pd.DataFrame:
     # BRFSS stores BMI * 100
     if "BMI" in df.columns:
         df["BMI"] = df["BMI"] / 100.0
+
+    df = derive_features(df)
 
     df["SURVEY_YEAR"] = int(file_path.stem)
     return df
