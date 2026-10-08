@@ -1,65 +1,120 @@
+"""Clean the raw BRFSS 2011-2015 files into one analysis-ready CSV.
+
+Run from the repo root:
+    uv run python src/ui_health_2026/clean_data.py
+"""
 from pathlib import Path
-import pandas as pd
+
 import numpy as np
+import pandas as pd
+
 from ui_health_2026.config import DATA_DIR, PROCESSED_DATA_DIR
 
 # -----------------------------------------------------------------------------
-# 1. FEATURE CONFIGURATION 
+# 1. FEATURE CONFIGURATION
 # -----------------------------------------------------------------------------
-# Common BRFSS column candidates (10 baseline placeholders)
-FEATURE_MAPPING = {
-    "DIABETE3": "Diabetes_Status",   # Target variable (1=Yes, 2=Yes-Pregnancy, 3=No, 4=Pre-diabetes)
-    "_RFHYPE5": "High_BP",          # High Blood Pressure calculated variable
-    "_RFCHOL":  "High_Chol",        # High Cholesterol calculated variable
-    "_BMI5":    "BMI",              # Body Mass Index (raw value is multiplied by 100)
-    "SMOKE100": "Smoker",           # Smoked at least 100 cigarettes
-    "CVDSTRK3": "Stroke",           # Ever told had a stroke
-    "_TOTINDA": "Phys_Activity",    # Physical activity in past 30 days
-    "_FRTLT1":  "Fruit_Consum",     # Consumed fruit 1+ times per day
-    "_VEGLT1":  "Veg_Consum",       # Consumed vegetables 1+ times per day
-    "SEX":      "Sex",              # Sex of respondent
+# clean_name: ([raw column names to try, in order], [BRFSS codes meaning "missing"])
+#
+# - Raw column names can change between survey years, so for each year we use the
+#   first candidate that exists in that file. Anything not found is reported below
+#   and ends up as NaN for that year.
+# - Missing codes are PER COLUMN. A code that means "Refused" in one column is a real
+#   answer in another (e.g. 7 = age group 60-64, 9 = Connecticut in _STATE).
+# - Values keep their raw BRFSS coding (e.g. 1 = Yes, 2 = No). Recode in notebooks.
+FEATURES = {
+    # --- Target ---------------------------------------------------------------
+    # DIABETE3: 1 = Yes, 2 = Yes only during pregnancy, 3 = No, 4 = Pre-diabetes
+    "Diabetes_Status": (["DIABETE3"], [7, 9]),
+    # --- Metabolic / clinical ---------------------------------------------------
+    "High_BP": (["_RFHYPE5"], [9]),                      # 1 = No, 2 = Yes
+    "High_Chol": (["_RFCHOL", "_RFCHOL1"], [9]),         # 1 = No, 2 = Yes
+    "BMI": (["_BMI5"], [9999]),                          # stored as BMI * 100
+    "Stroke": (["CVDSTRK3"], [7, 9]),
+    "Heart_Disease": (["_MICHD"], []),                   # 1 = Yes (MI/CHD), 2 = No
+    "Asthma": (["ASTHMA3"], [7, 9]),
+    "Other_Cancer": (["CHCOCNCR"], [7, 9]),
+    "Arthritis": (["HAVARTH3"], [7, 9]),
+    "Depression": (["ADDEPEV2"], [7, 9]),
+    "Kidney_Disease": (["CHCKIDNY"], [7, 9]),
+    # --- Lifestyle --------------------------------------------------------------
+    "Smoker": (["SMOKE100"], [7, 9]),                    # smoked 100+ cigarettes EVER
+    "Phys_Activity": (["_TOTINDA"], [9]),                # 1 = Yes, 2 = No
+    "Fruit_Consum": (["_FRTLT1", "_FRTLT1A"], [9]),
+    "Veg_Consum": (["_VEGLT1", "_VEGLT1A"], [9]),
+    "Heavy_Alcohol": (["_RFDRHV4", "_RFDRHV5"], [9]),
+    # --- General health and access ---------------------------------------------
+    "General_Health": (["GENHLTH"], [7, 9]),             # 1 = Excellent ... 5 = Poor
+    "Phys_Health_Days": (["PHYSHLTH"], [77, 99]),        # 88 = none -> 0
+    "Ment_Health_Days": (["MENTHLTH"], [77, 99]),        # 88 = none -> 0
+    "Diff_Walk": (["DIFFWALK"], [7, 9]),
+    "Health_Coverage": (["HLTHPLN1"], [7, 9]),
+    "Skipped_Doc_Cost": (["MEDCOST"], [7, 9]),
+    # --- Demographics -----------------------------------------------------------
+    "Age_Group": (["_AGEG5YR"], [14]),                   # 1 = 18-24 ... 13 = 80+
+    "Sex": (["SEX"], [7, 9]),
+    "Race": (["_RACEGR3", "_RACEGR2"], [9]),
+    "Marital": (["MARITAL"], [9]),
+    "Employment": (["EMPLOY1", "EMPLOY"], [9]),
+    "Veteran": (["VETERAN3"], [7, 9]),
+    "Children": (["CHILDREN"], [99]),                    # 88 = none -> 0
+    "Pregnant": (["PREGNANT"], [7, 9]),
+    # --- Socioeconomic and geography -------------------------------------------
+    "Income": (["INCOME2"], [77, 99]),                   # 1-8 income brackets
+    "Education": (["EDUCA"], [9]),                       # 1-6
+    "Housing": (["RENTHOM1"], [7, 9]),                   # 1 = Own, 2 = Rent, 3 = Other
+    "State": (["_STATE"], []),                           # FIPS code (no missing codes)
+    "Urban_Rural": (["MSCODE", "_URBSTAT"], []),
 }
 
-# Values treated as missing across BRFSS raw responses
-MISSING_CODES = [7, 9, 77, 99, 777, 999, 7777, 9999]
+# Columns where 88 means "none" (a real zero), not a missing value
+NONE_CODE_COLUMNS = ["Phys_Health_Days", "Ment_Health_Days", "Children"]
 
 
 # -----------------------------------------------------------------------------
 # 2. CLEANING FUNCTIONS
 # -----------------------------------------------------------------------------
 def clean_year_file(file_path: Path) -> pd.DataFrame:
-    """Reads a single year's CSV, filters columns, and maps special codes to NaN."""
+    """Reads one year's CSV, keeps the configured columns, and maps missing codes to NaN."""
     print(f"--> Processing {file_path.name}...")
 
-    # Read header first to find matching columns available in this specific CSV
+    # Find which raw column to use for each feature in THIS year's file
     header = pd.read_csv(file_path, nrows=0).columns.tolist()
-    available_cols = [col for col in FEATURE_MAPPING.keys() if col in header]
+    raw_to_clean = {}
+    for clean_name, (candidates, _) in FEATURES.items():
+        raw_name = next((c for c in candidates if c in header), None)
+        if raw_name is None:
+            print(f"    Not found in {file_path.name}: {clean_name} (tried {candidates})")
+        else:
+            raw_to_clean[raw_name] = clean_name
 
-    if not available_cols:
+    if not raw_to_clean:
         print(f"Warning: No matching feature columns found in {file_path.name}.")
         return pd.DataFrame()
 
-    # Load only necessary columns to save memory
-    df = pd.read_csv(file_path, usecols=available_cols, low_memory=False)
+    # Load only the needed columns to save memory, then use readable names
+    df = pd.read_csv(file_path, usecols=list(raw_to_clean), low_memory=False)
+    df = df.rename(columns=raw_to_clean)
 
-    # Add Survey Year identifier
+    # 88 = "none" is a real zero for day-count / children columns
+    for col in NONE_CODE_COLUMNS:
+        if col in df.columns:
+            df[col] = df[col].replace(88, 0)
+
+    # Replace BRFSS "Don't know" / "Refused" codes with NaN, column by column
+    for clean_name, (_, missing_codes) in FEATURES.items():
+        if clean_name in df.columns and missing_codes:
+            df[clean_name] = df[clean_name].replace(missing_codes, np.nan)
+
+    # BRFSS stores BMI * 100
+    if "BMI" in df.columns:
+        df["BMI"] = df["BMI"] / 100.0
+
     df["SURVEY_YEAR"] = int(file_path.stem)
-
-    # Replace BRFSS "Refused" and "Don't Know" codes with NaN
-    df = df.replace(MISSING_CODES, np.nan)
-
-    # Fix BRFSS raw BMI scaling (raw values are stored as BMI * 100)
-    if "_BMI5" in df.columns:
-        df["_BMI5"] = df["_BMI5"] / 100.0
-
-    # Rename columns to human-readable names for cleaner EDA
-    df = df.rename(columns=FEATURE_MAPPING)
-
     return df
 
 
 def run_pipeline():
-    """Runs data cleaning across all 5 raw datasets and exports a combined file."""
+    """Cleans all raw yearly files and exports one combined CSV."""
     PROCESSED_DATA_DIR.mkdir(parents=True, exist_ok=True)
 
     years = ["2011", "2012", "2013", "2014", "2015"]
@@ -78,12 +133,22 @@ def run_pipeline():
         print("Pipeline aborted: No valid raw datasets found.")
         return
 
-    print("\nMerging all 5 years into unified dataset...")
+    print("\nMerging all years into unified dataset...")
     full_df = pd.concat(dfs, ignore_index=True)
 
-    # Export to CSV (or Parquet if preferred) inside data/processed
+    # Target for the multinomial model: 0 = no diabetes (incl. pregnancy-only),
+    # 1 = prediabetes, 2 = diabetes. Raw Diabetes_Status is kept alongside it.
+    full_df["Diabetes_012"] = full_df["Diabetes_Status"].map({3: 0, 2: 0, 4: 1, 1: 2})
+
+    # Report columns that are completely empty in a given year (e.g. not asked that year)
+    all_missing = full_df.groupby("SURVEY_YEAR").agg(lambda s: s.isna().all())
+    print("\nColumns entirely missing, by year:")
+    for year, row in all_missing.iterrows():
+        cols = row[row].index.tolist()
+        print(f"    {year}: {cols if cols else 'none'}")
+
     output_path = PROCESSED_DATA_DIR / "cleaned_diabetes_5yr.csv"
-    print(f"Saving {len(full_df):,} total rows to {output_path}...")
+    print(f"\nSaving {len(full_df):,} total rows x {full_df.shape[1]} columns to {output_path}...")
     full_df.to_csv(output_path, index=False)
     print("Data cleaning pipeline execution finished successfully!\n")
 
