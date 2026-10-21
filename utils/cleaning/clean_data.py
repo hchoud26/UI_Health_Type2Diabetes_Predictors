@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from config import DATA_DIR, PROCESSED_DATA_DIR
+from src.config import DATA_DIR, PROCESSED_DATA_DIR
 
 # -----------------------------------------------------------------------------
 # 1. FEATURE CONFIGURATION
