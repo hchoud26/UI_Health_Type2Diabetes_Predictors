@@ -1,7 +1,7 @@
 """Clean the raw BRFSS 2011-2015 files into one analysis-ready CSV.
 
 Run from the repo root:
-    uv run python src/ui_health_2026/clean_data.py
+    uv run python -m utils.cleaning.clean_data
 """
 from pathlib import Path
 
@@ -75,6 +75,15 @@ EXTRA_RAW_COLUMNS = [
     "_FRUTSUM", "_VEGESUM",        # daily servings x 100 (2011, 2013, 2015 only)
     "_FRTLT1", "_VEGLT1",          # only used to sanity-check the derived flags
 ]
+
+# Columns filled with their median. Everything else is categorical.
+numericColumns = ["BMI", "Phys_Health_Days", "Ment_Health_Days", "Children"]
+
+# Stand-in value for "unknown" in categorical columns
+unknownCode = -1
+
+# Columns that are NaN by design (only asked of some people), so they don't count against a row
+skipPatternColumns = ["Pregnant"]
 
 
 # -----------------------------------------------------------------------------
@@ -158,6 +167,36 @@ def clean_year_file(file_path: Path) -> pd.DataFrame:
     return df
 
 
+def fillMissing(df: pd.DataFrame) -> pd.DataFrame:
+    """Drops rows with no diabetes label, drops rows with more NaNs than the median
+    row, then fills the leftover gaps (median for numeric, unknownCode for categorical).
+    Columns that were not asked at all in a survey year stay NaN for that year."""
+    df = df.dropna(subset=["Diabetes_Status"])
+
+    cols = [c for c in df.columns if c != "SURVEY_YEAR"]
+    notAsked = df[cols].isna().groupby(df["SURVEY_YEAR"]).transform("all")
+
+    countCols = [c for c in cols if c not in skipPatternColumns]
+    nanCounts = (df[countCols].isna() & ~notAsked[countCols]).sum(axis=1)
+    medianNans = nanCounts.median()
+    print(f"\nMedian NaNs per row (not counting columns not asked that year): {medianNans}")
+
+    keep = nanCounts <= medianNans
+    df = df[keep].copy()
+    notAsked = notAsked[keep]
+
+    for col in cols:
+        if col in numericColumns:
+            filled = df[col].fillna(df[col].median())
+        else:
+            filled = df[col].fillna(unknownCode)
+        df[col] = df[col].where(notAsked[col], filled)
+
+    print("Rows kept per year:")
+    print(df["SURVEY_YEAR"].value_counts().sort_index().to_string())
+    return df
+
+
 def run_pipeline():
     """Cleans all raw yearly files and exports one combined CSV."""
     PROCESSED_DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -180,17 +219,18 @@ def run_pipeline():
 
     print("\nMerging all years into unified dataset...")
     full_df = pd.concat(dfs, ignore_index=True)
-
-    # Target for the multinomial model: 0 = no diabetes (incl. pregnancy-only),
-    # 1 = prediabetes, 2 = diabetes. Raw Diabetes_Status is kept alongside it.
-    full_df["Diabetes_012"] = full_df["Diabetes_Status"].map({3: 0, 2: 0, 4: 1, 1: 2})
-
     # Report columns that are completely empty in a given year (e.g. not asked that year)
     all_missing = full_df.groupby("SURVEY_YEAR").agg(lambda s: s.isna().all())
     print("\nColumns entirely missing, by year:")
     for year, row in all_missing.iterrows():
         cols = row[row].index.tolist()
         print(f"    {year}: {cols if cols else 'none'}")
+
+    full_df = fillMissing(full_df)
+
+    # Target for the multinomial model: 0 = no diabetes (incl. pregnancy-only),
+    # 1 = prediabetes, 2 = diabetes. Raw Diabetes_Status is kept alongside it.
+    full_df["Diabetes_012"] = full_df["Diabetes_Status"].map({3: 0, 2: 0, 4: 1, 1: 2})
 
     output_path = PROCESSED_DATA_DIR / "cleaned_diabetes_5yr.csv"
     print(f"\nSaving {len(full_df):,} total rows x {full_df.shape[1]} columns to {output_path}...")
