@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
 authors = [
-    { name = "hchoud26", email = "hchou26@uic.edu" }
+    { name = "hchoud26", email = "hchou26@uic.edu" }, { name = "uhuss" , email = "uhuss2@uic.edu"}, {name = "CarolinaCarchi", email = "ccarc@uic.edu"}, {name = "hpate348", email = "hpate348@uic.edu"}
 ]
 requires-python = ">=3.11"
 dependencies = [
@@ -22,3 +22,7 @@ ui-health-2026 = "ui_health_2026:main"
 [build-system]
 requires = ["uv_build>=0.12.21,<0.13.0"]
 build-backend = "uv_build"
+
+
+[tool.uv]
+package = false
