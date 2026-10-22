@@ -57,7 +57,6 @@ FEATURES = {
     "Employment": (["EMPLOY1", "EMPLOY"], [9]),          # renamed 2013
     "Veteran": (["VETERAN3"], [7, 9]),
     "Children": (["CHILDREN"], [99]),                    # 88 = none -> 0
-    "Pregnant": (["PREGNANT"], [7, 9]),
     # --- Socioeconomic and geography -------------------------------------------
     "Income": (["INCOME2"], [77, 99]),                   # 1-8 income brackets
     "Education": (["EDUCA"], [9]),                       # 1-6
@@ -84,9 +83,6 @@ numericColumns = ["BMI", "Phys_Health_Days", "Ment_Health_Days", "Children"]
 
 # Stand-in value for "unknown" in categorical columns
 unknownCode = -1
-
-# Columns that are NaN by design (only asked of some people), so they don't count against a row
-skipPatternColumns = ["Pregnant"]
 
 
 # -----------------------------------------------------------------------------
@@ -175,10 +171,10 @@ def fillMissing(df: pd.DataFrame) -> pd.DataFrame:
     row, then fills the leftover gaps (median for numeric, unknownCode for categorical)."""
     df = df.dropna(subset=["Diabetes_Status"])
 
-    countCols = [c for c in df.columns if c not in skipPatternColumns and c != "SURVEY_YEAR"]
+    countCols = [c for c in df.columns if c != "SURVEY_YEAR"]
     nanCounts = df[countCols].isna().sum(axis=1)
     medianNans = nanCounts.median()
-    print(f"\nMedian NaNs per row (Pregnant not counted): {medianNans}")
+    print(f"\nMedian NaNs per row: {medianNans}")
     df = df[nanCounts <= medianNans].copy()
 
     for col in df.columns:
