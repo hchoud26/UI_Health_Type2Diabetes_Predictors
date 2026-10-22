@@ -8,7 +8,7 @@ from sklearn.metrics import accuracy_score, recall_score
 from config import PROCESSED_DATA_DIR
 
 # Load all years (2011-2015)
-df = pd.read_csv(PROCESSED_DATA_DIR / "cleaned_diabetes_5yr.csv", low_memory=False)
+df = pd.read_csv(PROCESSED_DATA_DIR / "cleaned_diabetes_odd_years.csv", low_memory=False)
 
 # Target built by clean_data.py: 0 = no diabetes, 1 = prediabetes, 2 = diabetes
 df = df.dropna(subset=["Diabetes_012"])
