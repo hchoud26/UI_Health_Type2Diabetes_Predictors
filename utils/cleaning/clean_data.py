@@ -8,6 +8,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+import sys
+
+# Add the project root directory (two levels up from utils/cleaning/) to sys.path
+ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+sys.path.append(str(ROOT_DIR))
+
 from src.config import DATA_DIR, PROCESSED_DATA_DIR
 
 # -----------------------------------------------------------------------------
