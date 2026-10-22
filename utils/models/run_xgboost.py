@@ -13,7 +13,7 @@ from config import PROCESSED_DATA_DIR
 
 def run_xgboost():
     # 1. Load the processed dataset
-    data_path = PROCESSED_DATA_DIR / "cleaned_diabetes_5yr.csv"
+    data_path = PROCESSED_DATA_DIR / "cleaned_diabetes_odd_years.csv"
     print(f"Loading data from {data_path}...")
     df = pd.read_csv(data_path)
 
