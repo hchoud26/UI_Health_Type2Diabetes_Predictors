@@ -1,14 +1,14 @@
-"""Clean the raw BRFSS 2011-2015 files into one analysis-ready CSV.
+"""Clean the raw BRFSS files (odd years 2011, 2013, 2015) into one analysis-ready CSV.
 
 Run from the repo root:
-    uv run python src/ui_health_2026/clean_data.py
+    uv run python -m utils.cleaning.clean_data
 """
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from ui_health_2026.config import DATA_DIR, PROCESSED_DATA_DIR
+from src.config import DATA_DIR, PROCESSED_DATA_DIR
 
 # -----------------------------------------------------------------------------
 # 1. FEATURE CONFIGURATION
@@ -23,12 +23,13 @@ from ui_health_2026.config import DATA_DIR, PROCESSED_DATA_DIR
 # - Values keep their raw BRFSS coding (e.g. 1 = Yes, 2 = No). Recode in notebooks.
 # - Heart_Disease, Fruit_Consum and Veg_Consum are NOT listed here: they are built
 #   from raw columns in derive_features() below.
+# - Diff_Walk is left out on purpose: it was not asked in 2011.
 FEATURES = {
     # --- Target ---------------------------------------------------------------
     # DIABETE3: 1 = Yes, 2 = Yes only during pregnancy, 3 = No, 4 = Pre-diabetes
     "Diabetes_Status": (["DIABETE3"], [7, 9]),
     # --- Metabolic / clinical ---------------------------------------------------
-    # High_BP / High_Chol were only asked in 2011, 2013, 2015 (NaN in 2012, 2014)
+    # High_BP / High_Chol are only asked in odd years, which is why we use odd years only
     "High_BP": (["_RFHYPE5"], [9]),                      # 1 = No, 2 = Yes
     "High_Chol": (["_RFCHOL", "_RFCHOL1"], [9]),         # 1 = No, 2 = Yes
     "BMI": (["_BMI5"], [9999]),                          # stored as BMI * 100
@@ -46,7 +47,6 @@ FEATURES = {
     "General_Health": (["GENHLTH"], [7, 9]),             # 1 = Excellent ... 5 = Poor
     "Phys_Health_Days": (["PHYSHLTH"], [77, 99]),        # 88 = none -> 0
     "Ment_Health_Days": (["MENTHLTH"], [77, 99]),        # 88 = none -> 0
-    "Diff_Walk": (["DIFFWALK"], [7, 9]),                 # only asked 2013-2015
     "Health_Coverage": (["HLTHPLN1"], [7, 9]),
     "Skipped_Doc_Cost": (["MEDCOST"], [7, 9]),
     # --- Demographics -----------------------------------------------------------
@@ -71,10 +71,22 @@ NONE_CODE_COLUMNS = ["Phys_Health_Days", "Ment_Health_Days", "Children"]
 
 # Raw columns loaded only to BUILD other features (dropped afterwards)
 EXTRA_RAW_COLUMNS = [
-    "CVDINFR4", "CVDCRHD4",        # heart attack, coronary heart disease (all 5 years)
-    "_FRUTSUM", "_VEGESUM",        # daily servings x 100 (2011, 2013, 2015 only)
+    "CVDINFR4", "CVDCRHD4",        # heart attack, coronary heart disease
+    "_FRUTSUM", "_VEGESUM",        # daily servings x 100 (odd years only)
     "_FRTLT1", "_VEGLT1",          # only used to sanity-check the derived flags
 ]
+
+# Odd years only: even years do not ask High_BP, High_Chol, Fruit or Veg
+years = ["2011", "2013", "2015"]
+
+# Columns filled with their median. Everything else is categorical.
+numericColumns = ["BMI", "Phys_Health_Days", "Ment_Health_Days", "Children"]
+
+# Stand-in value for "unknown" in categorical columns
+unknownCode = -1
+
+# Columns that are NaN by design (only asked of some people), so they don't count against a row
+skipPatternColumns = ["Pregnant"]
 
 
 # -----------------------------------------------------------------------------
@@ -158,11 +170,32 @@ def clean_year_file(file_path: Path) -> pd.DataFrame:
     return df
 
 
+def fillMissing(df: pd.DataFrame) -> pd.DataFrame:
+    """Drops rows with no diabetes label, drops rows with more NaNs than the median
+    row, then fills the leftover gaps (median for numeric, unknownCode for categorical)."""
+    df = df.dropna(subset=["Diabetes_Status"])
+
+    countCols = [c for c in df.columns if c not in skipPatternColumns and c != "SURVEY_YEAR"]
+    nanCounts = df[countCols].isna().sum(axis=1)
+    medianNans = nanCounts.median()
+    print(f"\nMedian NaNs per row (Pregnant not counted): {medianNans}")
+    df = df[nanCounts <= medianNans].copy()
+
+    for col in df.columns:
+        if col in numericColumns:
+            df[col] = df[col].fillna(df[col].median())
+        elif col != "SURVEY_YEAR":
+            df[col] = df[col].fillna(unknownCode)
+
+    print("Rows kept per year:")
+    print(df["SURVEY_YEAR"].value_counts().sort_index().to_string())
+    return df
+
+
 def run_pipeline():
-    """Cleans all raw yearly files and exports one combined CSV."""
+    """Cleans the odd-year raw files and exports one combined CSV."""
     PROCESSED_DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-    years = ["2011", "2012", "2013", "2014", "2015"]
     dfs = []
 
     for year in years:
@@ -181,18 +214,20 @@ def run_pipeline():
     print("\nMerging all years into unified dataset...")
     full_df = pd.concat(dfs, ignore_index=True)
 
-    # Target for the multinomial model: 0 = no diabetes (incl. pregnancy-only),
-    # 1 = prediabetes, 2 = diabetes. Raw Diabetes_Status is kept alongside it.
-    full_df["Diabetes_012"] = full_df["Diabetes_Status"].map({3: 0, 2: 0, 4: 1, 1: 2})
-
-    # Report columns that are completely empty in a given year (e.g. not asked that year)
+    # Report columns that are completely empty in a given year (should be none for odd years)
     all_missing = full_df.groupby("SURVEY_YEAR").agg(lambda s: s.isna().all())
     print("\nColumns entirely missing, by year:")
     for year, row in all_missing.iterrows():
         cols = row[row].index.tolist()
         print(f"    {year}: {cols if cols else 'none'}")
 
-    output_path = PROCESSED_DATA_DIR / "cleaned_diabetes_5yr.csv"
+    full_df = fillMissing(full_df)
+
+    # Target for the multinomial model: 0 = no diabetes (incl. pregnancy-only),
+    # 1 = prediabetes, 2 = diabetes. Raw Diabetes_Status is kept alongside it.
+    full_df["Diabetes_012"] = full_df["Diabetes_Status"].map({3: 0, 2: 0, 4: 1, 1: 2})
+
+    output_path = PROCESSED_DATA_DIR / "cleaned_diabetes_odd_years.csv"
     print(f"\nSaving {len(full_df):,} total rows x {full_df.shape[1]} columns to {output_path}...")
     full_df.to_csv(output_path, index=False)
     print("Data cleaning pipeline execution finished successfully!\n")
