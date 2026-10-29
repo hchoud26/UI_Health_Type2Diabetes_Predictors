@@ -81,3 +81,5 @@ tempCodeRunnerFile.py
 *.pkl
 *.zip
 *.tar.gz
+# Allow aggregate summary tables (not raw data)
+!reports/tables/*.xlsx

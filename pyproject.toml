@@ -8,12 +8,19 @@ authors = [
 ]
 requires-python = ">=3.11"
 dependencies = [
+    "imbalanced-learn>=0.14.2",
     "jupyter>=1.1.1",
+    "kagglehub>=1.0.3",
+    "lightgbm>=4.7.0",
     "matplotlib>=3.11.2",
+    "openpyxl>=3.1.5",
     "pandas>=3.0.6",
     "scikit-learn>=1.9.1",
     "seaborn>=0.13.2",
+    "shap>=0.51.0",
     "streamlit>=1.64.0",
+    "tableone>=0.9.6",
+    "xgboost>=3.2.0",
 ]
 
 [project.scripts]
