@@ -5,6 +5,8 @@ from pathlib import Path
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
+from IPython.display import display
+
 from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
@@ -16,10 +18,10 @@ from utils.models.split import getSplit
 def run_model_evaluation(features, target="Diabetes_012"):
     """
     Chunk 1 helper: Loads data, applies feature selection and shared split,
-    trains the unregularized multinomial logistic regression model, and prints results.
+    trains the unregularized multinomial logistic regression model, and displays results.
     """
     # Load data
-    df = pd.read_csv(PROCESSED_DATA_DIR / "cleaned_diabetes_odd_years.csv")
+    df = pd.read_csv(PROCESSED_DATA_DIR / "cleaned_diabetes_5yr.csv")
 
     # Keep available features and drop NaNs
     available_features = [c for c in features if c in df.columns]
@@ -60,7 +62,6 @@ def run_model_evaluation(features, target="Diabetes_012"):
     print("\n--- Confusion Matrix ---")
     print(conf_matrix)
 
-    # Return pipeline and metadata needed for Chunk 2
     return pipeline, available_features
 
 
