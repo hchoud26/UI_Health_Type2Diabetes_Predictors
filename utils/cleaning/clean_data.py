@@ -47,6 +47,8 @@ FEATURES = {
     "Kidney_Disease": (["CHCKIDNY"], [7, 9]),
     # --- Lifestyle --------------------------------------------------------------
     "Smoker": (["SMOKE100"], [7, 9]),                    # smoked 100+ cigarettes EVER
+    # 1 = current every day, 2 = current some days, 3 = former, 4 = never
+    "Smoker_Status": (["_SMOKER3"], [9]),
     "Phys_Activity": (["_TOTINDA"], [9]),                # 1 = Yes, 2 = No
     "Heavy_Alcohol": (["_RFDRHV4", "_RFDRHV5"], [9]),    # renamed in 2015
     # --- General health and access ---------------------------------------------
@@ -69,6 +71,10 @@ FEATURES = {
     "Housing": (["RENTHOM1"], [7, 9]),                   # 1 = Own, 2 = Rent, 3 = Other
     "State": (["_STATE"], []),                           # FIPS code (no missing codes)
     "Urban_Rural": (["MSCODE", "_URBSTAT"], []),
+    # --- Survey design ----------------------------------------------------------
+    # Final weight. NOT a model feature, drop it before training. Divide by the
+    # number of pooled years (3) when using it so the total is one population.
+    "Survey_Weight": (["_LLCPWT"], []),
 }
 
 # Columns where 88 means "none" (a real zero), not a missing value
@@ -85,7 +91,7 @@ EXTRA_RAW_COLUMNS = [
 years = ["2011", "2013", "2015"]
 
 # Columns filled with their median. Everything else is categorical.
-numericColumns = ["BMI", "Phys_Health_Days", "Ment_Health_Days", "Children"]
+numericColumns = ["BMI", "Phys_Health_Days", "Ment_Health_Days", "Children", "Survey_Weight"]
 
 # Stand-in value for "unknown" in categorical columns
 unknownCode = -1
