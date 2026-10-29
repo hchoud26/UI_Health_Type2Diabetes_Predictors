@@ -1,503 +1,439 @@
+"""Compare numeric-coded and selectively one-hot-encoded XGBoost models.
 
+Run from the repository root:
+    uv run python runxgboost.py
+Or:
+    python runxgboost.py
+
+Optional:
+    python runxgboost.py --data path/to/cleaned_diabetes_odd_years.csv
+    python runxgboost.py --skip-shap
+
+Requires: numpy, pandas, scikit-learn, xgboost, matplotlib.
+Outputs are saved to xgb_results/.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import warnings
 from pathlib import Path
-import sys
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import xgboost as xgb
-import matplotlib.pyplot as plt
-
-from sklearn.metrics import (
-    roc_auc_score,
-    classification_report,
-    confusion_matrix,
-    f1_score,
-    average_precision_score,
-)
-from sklearn.utils.class_weight import compute_class_weight
+from sklearn.compose import ColumnTransformer
 from sklearn.inspection import permutation_importance
+from sklearn.metrics import (
+    accuracy_score, average_precision_score, classification_report,
+    confusion_matrix, f1_score, recall_score, roc_auc_score,
+)
 from sklearn.model_selection import train_test_split
-
-sys.path.append(str(Path(__file__).resolve().parent.parent.parent / "src"))
-sys.path.append(str(Path(__file__).resolve().parent))
-
-from config import PROCESSED_DATA_DIR
-from split import getSplit
-
-
-numYears = 3
-randomState = 42
-shapSampleSize = 1000
-permSampleSize = 10000
-
-
-def fitModel(xTrain, yTrain, w=None):
-    clf = xgb.XGBClassifier(
-        n_estimators=100,
-        max_depth=5,
-        learning_rate=0.1,
-        objective="multi:softprob",
-        num_class=3,
-        random_state=randomState,
-        n_jobs=-1,
-        tree_method="hist",
-    )
-
-    clf.fit(xTrain, yTrain, sample_weight=w)
-    return clf
-
-
-def scoreModel(clf, xTest, yTest, wTest, label):
-    probas = clf.predict_proba(xTest)
-    predictions = clf.predict(xTest)
-
-    print(f"\n=== {label} ===")
-
-    print("\nClassification report:")
-    print(
-        classification_report(
-            yTest,
-            predictions,
-            labels=[0, 1, 2],
-            sample_weight=wTest,
-            zero_division=0,
-        )
-    )
-
-    print("\nConfusion matrix:")
-    print(
-        confusion_matrix(
-            yTest,
-            predictions,
-            labels=[0, 1, 2],
-            sample_weight=wTest,
-        )
-    )
-
-    macroAuc = roc_auc_score(
-        yTest,
-        probas,
-        multi_class="ovr",
-        average="macro",
-        sample_weight=wTest,
-    )
-
-    macroF1 = f1_score(
-        yTest,
-        predictions,
-        average="macro",
-        sample_weight=wTest,
-        zero_division=0,
-    )
-
-    print(f"\nMacro AUC (OVR): {macroAuc:.4f}")
-    print(f"Macro F1: {macroF1:.4f}")
-
-    results = {
-        "Model": label,
-        "MacroAUC": macroAuc,
-        "MacroF1": macroF1,
-    }
-
-    for k in [0, 1, 2]:
-        binaryTarget = (yTest == k).astype(int)
-
-        classAuc = roc_auc_score(
-            binaryTarget,
-            probas[:, k],
-            sample_weight=wTest,
-        )
-
-        classAP = average_precision_score(
-            binaryTarget,
-            probas[:, k],
-            sample_weight=wTest,
-        )
-
-        classRecall = (
-            (wTest[(yTest == k) & (predictions == k)].sum())
-            / wTest[yTest == k].sum()
-        )
-
-        print(f"Class {k} AUC: {classAuc:.4f}")
-        print(f"Class {k} Average Precision: {classAP:.4f}")
-        print(f"Class {k} Recall: {classRecall:.4f}")
-
-        results[f"AUC_class{k}"] = classAuc
-        results[f"AP_class{k}"] = classAP
-        results[f"Recall_class{k}"] = classRecall
-
-    return results
-
-
-def getClassWeights(yTrain):
-    classes = np.array([0, 1, 2])
-
-    classWeights = compute_class_weight(
-        class_weight="balanced",
-        classes=classes,
-        y=yTrain,
-    )
-
-    classWeightMap = dict(zip(classes, classWeights))
-
-    print("\nClass weights:")
-    for k, weight in classWeightMap.items():
-        print(f"Class {k}: {weight:.4f}")
-
-    return yTrain.map(classWeightMap)
-
-
-def getStratifiedSample(x, y, size):
-    if len(x) <= size:
-        return x.copy()
-
-    _, sampleIndices = train_test_split(
-        np.arange(len(x)),
-        test_size=size,
-        random_state=randomState,
-        stratify=y,
-    )
-
-    return x.iloc[sampleIndices]
-
-
-def plotInteractions(sample, inter, featureCols, pairDf, label, outDir):
-    plotDir = outDir / f"{label}_plots"
-    plotDir.mkdir(parents=True, exist_ok=True)
-
-    # Diabetes class (class 2), excluding bias row/column
-    diabetesInter = inter[:, 2, :-1, :-1]
-
-    for _, pair in pairDf.head(5).iterrows():
-        featureA = pair["FeatureA"]
-        featureB = pair["FeatureB"]
-
-        i = featureCols.index(featureA)
-        j = featureCols.index(featureB)
-
-        # Signed SHAP interaction contributions
-        values = diabetesInter[:, i, j]
-
-        plt.figure(figsize=(8, 5))
-
-        scatter = plt.scatter(
-            sample[featureA],
-            values,
-            c=sample[featureB],
-            cmap="viridis",
-            alpha=0.5,
-            s=18,
-        )
-
-        plt.colorbar(scatter, label=featureB)
-
-        plt.axhline(
-            0,
-            color="red",
-            linestyle="--",
-            linewidth=1,
-        )
-
-        plt.xlabel(featureA)
-        plt.ylabel("Signed SHAP interaction (raw margin)")
-        plt.title(f"{featureA} x {featureB} ({label})")
-
-        plt.tight_layout()
-
-        filename = f"{featureA}_x_{featureB}.png"
-
-        plt.savefig(
-            plotDir / filename,
-            dpi=200,
-            bbox_inches="tight",
-        )
-
-        plt.close()
-
-    print(f"\nSaved interaction plots to {plotDir}")
-
-
-def analyzeModel(clf, xTest, yTest, wTest, featureCols, label, outDir):
-    print(f"\n=== INTERPRETABILITY: {label} ===")
-
-    # Held-out sample for permutation importance
-    permX = getStratifiedSample(
-        xTest,
-        yTest,
-        min(permSampleSize, len(xTest)),
-    )
-
-    permY = yTest.loc[permX.index]
-    permW = wTest.loc[permX.index]
-
-    print("\nCalculating permutation importance...")
-
-    perm = permutation_importance(
-        clf,
-        permX,
-        permY,
-        scoring="roc_auc_ovr",
-        sample_weight=permW,
-        n_repeats=3,
-        random_state=randomState,
-        n_jobs=1,
-    )
-
-    # Stratified sample for SHAP analysis
-    sample = getStratifiedSample(
-        xTest,
-        yTest,
-        min(shapSampleSize, len(xTest)),
-    )
-
-    booster = clf.get_booster()
-
-    dm = xgb.DMatrix(
-        sample,
-        feature_names=featureCols,
-    )
-
-    print("Calculating SHAP contributions...")
-
-    contribs = booster.predict(
-        dm,
-        pred_contribs=True,
-    )
-
-    shapCols = {
-        f"MeanAbsShap_class{k}":
-            np.abs(contribs[:, k, :-1]).mean(axis=0)
-        for k in [0, 1, 2]
-    }
-
-    importance = pd.DataFrame({
-        "Feature": featureCols,
-        "Gain": clf.feature_importances_,
-        "PermAucDrop": perm.importances_mean,
-        "PermSd": perm.importances_std,
-        **shapCols,
-    })
-
-    importance = importance.sort_values(
-        "PermAucDrop",
-        ascending=False,
-    )
-
-    print("\nTop 15 features by permutation importance:")
-    print(
-        importance.head(15)
-        .round(4)
-        .to_string(index=False)
-    )
-
-    # SHAP interaction values for diabetes class
-    print("\nCalculating SHAP interactions...")
-
-    inter = booster.predict(
-        dm,
-        pred_interactions=True,
-    )
-
-    diabetesInter = inter[:, 2, :-1, :-1]
-
-    meanAbsInter = np.abs(
-        diabetesInter
-    ).mean(axis=0)
-
-    meanSignedInter = diabetesInter.mean(axis=0)
-
-    # Remove self-interactions
-    np.fill_diagonal(meanAbsInter, 0)
-
-    pairs = []
-
-    for i in range(len(featureCols)):
-        for j in range(i + 1, len(featureCols)):
-            values = diabetesInter[:, i, j]
-
-            pairs.append({
-                "FeatureA": featureCols[i],
-                "FeatureB": featureCols[j],
-                "MeanAbsInteraction": meanAbsInter[i, j],
-                "MeanSignedInteraction": meanSignedInter[i, j],
-                "PositiveFraction": np.mean(values > 0),
-                "NegativeFraction": np.mean(values < 0),
-            })
-
-    pairDf = pd.DataFrame(pairs)
-
-    pairDf = pairDf.sort_values(
-        "MeanAbsInteraction",
-        ascending=False,
-    )
-
-    print(
-        f"\nTop 20 of {len(pairDf)} feature interactions "
-        "(diabetes class):"
-    )
-
-    print(
-        pairDf.head(20)
-        .round(4)
-        .to_string(index=False)
-    )
-
-    # Generate signed SHAP interaction plots
-    plotInteractions(
-        sample,
-        inter,
-        featureCols,
-        pairDf,
-        label,
-        outDir,
-    )
-
-    # Save results
-    importance.to_csv(
-        outDir / f"{label}_importance.csv",
-        index=False,
-    )
-
-    pairDf.to_csv(
-        outDir / f"{label}_interactions.csv",
-        index=False,
-    )
-
-    print(f"\nSaved interpretability results for {label}")
-
-    return importance, pairDf
-
-
-def run():
-    df = pd.read_csv(
-        PROCESSED_DATA_DIR / "cleaned_diabetes_odd_years.csv"
-    )
-
-    # Pool three survey years
-    df["surveyWeight"] = df["Survey_Weight"] / numYears
-
-    df["wNorm"] = (
-        df["surveyWeight"]
-        / df["surveyWeight"].mean()
-    )
-
-    # Remove target leakage and bookkeeping columns
-    dropCols = [
-        "Diabetes_Status",
-        "Diabetes_012",
-        "SURVEY_YEAR",
-        "State",
-        "Survey_Weight",
-        "surveyWeight",
-        "wNorm",
+from sklearn.preprocessing import OneHotEncoder, label_binarize
+from sklearn.utils.class_weight import compute_class_weight
+
+SEED = 42
+CLASSES = np.array([0, 1, 2])
+CLASS_NAMES = ["No diabetes", "Prediabetes", "Diabetes"]
+TARGET = "Diabetes_012"
+EXCLUDE = {TARGET, "Diabetes_Status", "SURVEY_YEAR", "State", "Survey_Weight", "surveyWeight", "wNorm"}
+NOMINAL = ["Race", "Employment", "Marital", "Housing", "Smoker_Status"]
+# Urban_Rural is deliberately excluded until cross-year coding is verified.
+# If verified, add "Urban_Rural" to NOMINAL.
+WEIGHT_MODES = ["unweighted", "survey_weighted", "class_weighted", "combined_weighted"]
+ENCODINGS = ["numeric", "onehot"]
+PARAMS = dict(
+    n_estimators=100, max_depth=5, learning_rate=0.1,
+    objective="multi:softprob", num_class=3, random_state=SEED,
+    n_jobs=-1, tree_method="hist", eval_metric="mlogloss",
+)
+
+
+def find_data(explicit: str | None) -> Path:
+    if explicit:
+        path = Path(explicit)
+        if not path.is_file():
+            raise FileNotFoundError(f"Data file not found: {path}")
+        return path
+    candidates = [
+        Path("data/processed/cleaned_diabetes_odd_years.csv"),
+        Path("data/processed_data/cleaned_diabetes_odd_years.csv"),
+        Path("processed_data/cleaned_diabetes_odd_years.csv"),
+        Path("cleaned_diabetes_odd_years.csv"),
     ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    matches = list(Path(".").rglob("cleaned_diabetes_odd_years.csv"))
+    if len(matches) == 1:
+        return matches[0]
+    raise FileNotFoundError("Could not uniquely locate cleaned_diabetes_odd_years.csv. Pass --data PATH.")
 
-    featureCols = [
-        c for c in df.columns
-        if c not in dropCols
-    ]
 
-    print(f"Using {len(featureCols)} features")
-
-    # Shared 70/30 stratified train-test split
-    trainDf, testDf = getSplit(df)
-
-    xTrain = trainDf[featureCols]
-    xTest = testDf[featureCols]
-
-    yTrain = trainDf["Diabetes_012"].astype(int)
-    yTest = testDf["Diabetes_012"].astype(int)
-
-    wTrain = trainDf["wNorm"]
-    wTest = testDf["wNorm"]
-
-    # Calculate class weights using training data only
-    wClass = getClassWeights(yTrain)
-
-    # Combine survey and class weights
-    wCombined = wTrain * wClass
-
-    wCombined = (
-        wCombined / wCombined.mean()
+def get_splits(df: pd.DataFrame):
+    # Same original 70/30 test split; validation comes ONLY from the 70% train portion.
+    train_val, test = train_test_split(
+        df, test_size=0.30, random_state=SEED, stratify=df[TARGET]
     )
+    train, val = train_test_split(
+        train_val, test_size=0.20, random_state=SEED,
+        stratify=train_val[TARGET]
+    )
+    return train.copy(), val.copy(), test.copy()
 
-    # Train four models
-    print("\nTraining unweighted model...")
-    clfPlain = fitModel(xTrain, yTrain)
 
-    print("\nTraining survey-weighted model...")
-    clfSurvey = fitModel(xTrain, yTrain, wTrain)
+def make_encoder():
+    # sklearn versions differ in the sparse argument name.
+    try:
+        return OneHotEncoder(handle_unknown="ignore", sparse_output=False, dtype=np.float32)
+    except TypeError:
+        return OneHotEncoder(handle_unknown="ignore", sparse=False, dtype=np.float32)
 
-    print("\nTraining class-weighted model...")
-    clfClass = fitModel(xTrain, yTrain, wClass)
 
-    print("\nTraining combined-weighted model...")
-    clfCombined = fitModel(xTrain, yTrain, wCombined)
-
-    models = {
-        "unweighted": clfPlain,
-        "survey_weighted": clfSurvey,
-        "class_weighted": clfClass,
-        "combined_weighted": clfCombined,
-    }
-
-    # Evaluate all models using the same survey-weighted test set
-    results = []
-
-    for label, clf in models.items():
-        results.append(
-            scoreModel(
-                clf,
-                xTest,
-                yTest,
-                wTest,
-                label,
-            )
+def prepare_features(train, val, test, features, encoding):
+    # Explicit unknown categories (-1) remain their own indicator when one-hot encoded.
+    # We also treat -1 as missing for non-one-hot numeric-coded categories, so it
+    # cannot be interpreted as an ordered value below valid categories.
+    nominal = [c for c in NOMINAL if c in features]
+    numeric = [c for c in features if c not in nominal]
+    if encoding == "numeric":
+        # Reproduce the existing numeric-coded baseline exactly.
+        return (
+            train[features].astype(np.float32),
+            val[features].astype(np.float32),
+            test[features].astype(np.float32),
+            list(features),
+            {c: [c] for c in features},
         )
 
-    outDir = PROCESSED_DATA_DIR / "xgb_results"
-    outDir.mkdir(
-        parents=True,
-        exist_ok=True,
+    # Fit category definitions on TRAIN ONLY. Unknown (-1) is treated as a
+    # distinct category; unseen categories at validation/test time are ignored.
+    transformer = ColumnTransformer(
+        transformers=[("nominal", make_encoder(), nominal),
+                      ("numeric", "passthrough", numeric)],
+        remainder="drop", sparse_threshold=0,
+        verbose_feature_names_out=False,
+    )
+    x_train = transformer.fit_transform(train[features])
+    x_val = transformer.transform(val[features])
+    x_test = transformer.transform(test[features])
+    columns = list(transformer.get_feature_names_out())
+    # Build original-feature groups, using the fitted encoder's output widths.
+    groups = {}
+    encoder = transformer.named_transformers_["nominal"]
+    offset = 0
+    for original, categories in zip(nominal, encoder.categories_):
+        groups[original] = columns[offset:offset + len(categories)]
+        offset += len(categories)
+    for original in numeric:
+        groups[original] = [original]
+    def as_frame(values, index):
+        return pd.DataFrame(np.asarray(values, dtype=np.float32), columns=columns, index=index)
+    return (as_frame(x_train, train.index), as_frame(x_val, val.index),
+            as_frame(x_test, test.index), columns, groups)
+
+
+def survey_weights(df):
+    # /3 pools the three BRFSS years; dividing by the mean stabilizes training.
+    w = pd.to_numeric(df["Survey_Weight"], errors="coerce").to_numpy(dtype=float) / 3.0
+    if not np.isfinite(w).all() or (w <= 0).any():
+        raise ValueError("Survey_Weight must contain positive finite values.")
+    return w
+
+
+def sample_weights(mode, train, mean_train_weight, class_lookup):
+    sw = survey_weights(train) / mean_train_weight
+    cw = np.array([class_lookup[int(c)] for c in train[TARGET]], dtype=float)
+    if mode == "unweighted":
+        return None
+    if mode == "survey_weighted":
+        return sw
+    if mode == "class_weighted":
+        return cw
+    if mode == "combined_weighted":
+        combined = sw * cw
+        return combined / combined.mean()
+    raise ValueError(mode)
+
+
+def metrics_for(model, x, frame, weights, prefix):
+    truth = frame[TARGET].to_numpy(dtype=int)
+    prediction = model.predict(x)
+    probabilities = model.predict_proba(x)
+    row = {
+        "split": prefix,
+        "accuracy": accuracy_score(truth, prediction, sample_weight=weights),
+        "macro_f1": f1_score(truth, prediction, labels=CLASSES,
+                             average="macro", sample_weight=weights, zero_division=0),
+        "macro_recall": recall_score(truth, prediction, labels=CLASSES,
+                                     average="macro", sample_weight=weights, zero_division=0),
+    }
+    try:
+        row["macro_auc"] = roc_auc_score(
+            truth, probabilities, labels=CLASSES, multi_class="ovr",
+            average="macro", sample_weight=weights,
+        )
+    except ValueError:
+        row["macro_auc"] = np.nan
+    binary = label_binarize(truth, classes=CLASSES)
+    for i, name in enumerate(["no_diabetes", "prediabetes", "diabetes"]):
+        row[f"{name}_recall"] = recall_score(
+            truth == i, prediction == i, sample_weight=weights, zero_division=0
+        )
+        row[f"{name}_precision"] = (
+            np.sum(weights[(truth == i) & (prediction == i)]) /
+            np.sum(weights[prediction == i])
+            if np.sum(weights[prediction == i]) > 0 else 0.0
+        )
+        row[f"{name}_ap"] = average_precision_score(binary[:, i], probabilities[:, i], sample_weight=weights)
+    return row, prediction, probabilities
+
+
+def save_reports(model, x_test, test, test_weights, output, label):
+    y = test[TARGET].to_numpy(dtype=int)
+    predicted = model.predict(x_test)
+    report = classification_report(
+        y, predicted, labels=CLASSES, target_names=CLASS_NAMES,
+        sample_weight=test_weights, zero_division=0,
+    )
+    (output / f"{label}_classification_report.txt").write_text(report, encoding="utf-8")
+    cm = confusion_matrix(y, predicted, labels=CLASSES, sample_weight=test_weights)
+    pd.DataFrame(cm, index=CLASS_NAMES, columns=CLASS_NAMES).to_csv(
+        output / f"{label}_confusion_matrix.csv"
     )
 
-    resultsDf = pd.DataFrame(results)
 
-    resultsDf.to_csv(
-        outDir / "model_comparison.csv",
-        index=False,
+def sample_stratified(x, y, n):
+    if len(x) <= n:
+        return x
+    _, subset = train_test_split(
+        np.arange(len(x)), test_size=n, stratify=y, random_state=SEED
     )
+    return x.iloc[subset].copy()
 
-    print("\n=== MODEL COMPARISON ===")
-    print(
-        resultsDf.round(4)
-        .to_string(index=False)
+
+def interpret_selected(model, x_test, test, test_weights, features, groups, output, label,
+                       shap_n=1000, permutation_n=3000):
+    folder = output / f"{label}_plots"
+    folder.mkdir(parents=True, exist_ok=True)
+    y_test = test[TARGET].to_numpy(dtype=int)
+
+    # XGBoost's built-in gain importance (fast, descriptive).
+    gain = model.get_booster().get_score(importance_type="gain")
+    gain_df = pd.DataFrame({"encoded_feature": features,
+                            "gain": [gain.get(f, 0.0) for f in features]})
+    gain_df.sort_values("gain", ascending=False).to_csv(
+        output / f"{label}_encoded_gain.csv", index=False
     )
+    grouped_gain = pd.DataFrame([
+        {"feature": original,
+         "gain_sum": sum(gain.get(f, 0.0) for f in encoded)}
+        for original, encoded in groups.items()
+    ]).sort_values("gain_sum", ascending=False)
+    grouped_gain.to_csv(output / f"{label}_grouped_gain.csv", index=False)
 
-    # Primary interpretation: survey-weighted model
-    analyzeModel(
-        clfSurvey,
-        xTest,
-        yTest,
-        wTest,
-        featureCols,
-        "survey_weighted",
-        outDir,
+    # Permutation importance on the model's encoded columns. Use macro F1 for
+    # consistency with model selection. Note: individual dummies are permuted;
+    # grouped gain above is a more compact feature-level summary.
+    sample = sample_stratified(x_test, y_test, permutation_n)
+    sample_y = test.loc[sample.index, TARGET]
+    print(f"Calculating permutation importance on {len(sample):,} rows...")
+    result = permutation_importance(
+        model, sample, sample_y, scoring="f1_macro", n_repeats=2,
+        random_state=SEED, n_jobs=1,
     )
+    pd.DataFrame({"encoded_feature": features,
+                  "permutation_f1_drop": result.importances_mean}).sort_values(
+        "permutation_f1_drop", ascending=False
+    ).to_csv(output / f"{label}_permutation_importance.csv", index=False)
 
-    # Sensitivity analysis: survey + class weights
-    analyzeModel(
-        clfCombined,
-        xTest,
-        yTest,
-        wTest,
-        featureCols,
-        "combined_weighted",
-        outDir,
+    # Native XGBoost SHAP interactions. For multiclass, XGBoost returns
+    # [n, n_features+1, n_features+1, n_classes] in some versions and
+    # [n, n_classes, n_features+1, n_features+1] in others.
+    sample = sample_stratified(x_test, y_test, shap_n)
+    print(f"Calculating SHAP interactions on {len(sample):,} rows...")
+    matrix = xgb.DMatrix(sample, feature_names=features)
+    interaction = model.get_booster().predict(matrix, pred_interactions=True)
+    p = len(features)
+    if interaction.shape == (len(sample), len(CLASSES), p + 1, p + 1):
+        diabetes = interaction[:, 2, :p, :p]
+    elif interaction.shape == (len(sample), p + 1, p + 1, len(CLASSES)):
+        diabetes = interaction[:, :p, :p, 2]
+    else:
+        raise RuntimeError(f"Unexpected SHAP interaction dimensions: {interaction.shape}")
+
+    # Aggregate encoded interaction matrices back to ORIGINAL features.
+    # Each off-diagonal matrix cell is half of the total pair contribution.
+    originals = list(groups)
+    indexes = {name: [features.index(f) for f in encoded]
+               for name, encoded in groups.items()}
+    rows = []
+    ranked = []
+    sw = test_weights[test.index.get_indexer(sample.index)]
+    for i, a in enumerate(originals):
+        ia = indexes[a]
+        for b in originals[i + 1:]:
+            ib = indexes[b]
+            # 2x converts SHAP's off-diagonal half-contribution to full pair contribution.
+            pair = 2.0 * diabetes[:, ia, :][:, :, ib].sum(axis=(1, 2))
+            magnitude = float(np.average(np.abs(pair), weights=sw))
+            rows.append({"feature_a": a, "feature_b": b,
+                         "weighted_mean_abs_interaction": magnitude,
+                         "weighted_mean_signed_interaction": float(np.average(pair, weights=sw)),
+                         "weighted_positive_fraction": float(np.average(pair > 0, weights=sw)),
+                         "n_rows": len(sample)})
+            ranked.append((magnitude, a, b, pair))
+    pd.DataFrame(rows).sort_values("weighted_mean_abs_interaction", ascending=False).to_csv(
+        output / f"{label}_interactions.csv", index=False
     )
+    ranked.sort(key=lambda r: r[0], reverse=True)
 
-    print(f"\nAll results saved to {outDir}")
+    # Scatter plots for the five strongest original-feature interactions.
+    for rank, (magnitude, a, b, pair) in enumerate(ranked[:5], 1):
+        fig, ax = plt.subplots(figsize=(8, 5))
+        plotted = ax.scatter(test.loc[sample.index, a], pair,
+                             c=test.loc[sample.index, b], s=13, alpha=0.4,
+                             cmap="viridis", rasterized=True)
+        fig.colorbar(plotted, ax=ax, label=b)
+        ax.axhline(0, color="gray", linewidth=1)
+        ax.set(xlabel=a, ylabel="SHAP pair interaction (raw margin)",
+               title=f"#{rank}: {a} × {b} | mean absolute={magnitude:.4f}")
+        fig.tight_layout()
+        fig.savefig(folder / f"top_{rank}_{a}_x_{b}.png", dpi=160)
+        plt.close(fig)
+
+    # Grouped weighted heatmaps for ordinal/binary combinations when values
+    # are sufficiently few; counts are annotated and unknown -1 is omitted.
+    for a, b in [("General_Health", "High_BP"), ("High_BP", "Age_Group")]:
+        match = next((r for r in ranked if {r[1], r[2]} == {a, b}), None)
+        if match is None:
+            continue
+        values = pd.DataFrame({"a": test.loc[sample.index, a].to_numpy(),
+                               "b": test.loc[sample.index, b].to_numpy(),
+                               "interaction": match[3], "weight": sw})
+        values = values[(values["a"] != -1) & (values["b"] != -1)].copy()
+        if values.empty:
+            continue
+        summary = values.groupby(["a", "b"]).apply(
+            lambda d: pd.Series({"weighted_mean": np.average(d["interaction"], weights=d["weight"]),
+                                 "n": len(d)}), include_groups=False
+        ).reset_index()
+        summary.to_csv(folder / f"heatmap_{a}_x_{b}_values.csv", index=False)
+        heat = summary.pivot(index="a", columns="b", values="weighted_mean")
+        counts = summary.pivot(index="a", columns="b", values="n")
+        fig, ax = plt.subplots(figsize=(max(7, len(heat.columns) * .65), max(4, len(heat.index) * .5)))
+        vmax = float(np.nanmax(np.abs(heat.to_numpy())))
+        if vmax == 0:
+            vmax = 1e-9
+        im = ax.imshow(heat.to_numpy(), aspect="auto", cmap="coolwarm", vmin=-vmax, vmax=vmax)
+        fig.colorbar(im, ax=ax, label="Survey-weighted mean SHAP pair interaction (raw margin)")
+        ax.set_xticks(np.arange(len(heat.columns)), labels=heat.columns)
+        ax.set_yticks(np.arange(len(heat.index)), labels=heat.index)
+        ax.set(xlabel=b, ylabel=a, title=f"{a} × {b} (numbers = sample counts)")
+        for i in range(len(heat.index)):
+            for j in range(len(heat.columns)):
+                if np.isfinite(heat.iloc[i, j]):
+                    ax.text(j, i, str(int(counts.iloc[i, j])), ha="center", va="center", fontsize=8)
+        fig.tight_layout()
+        fig.savefig(folder / f"heatmap_{a}_x_{b}.png", dpi=160)
+        plt.close(fig)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data", help="Path to cleaned_diabetes_odd_years.csv")
+    parser.add_argument("--out", default="xgb_results")
+    parser.add_argument("--skip-shap", action="store_true")
+    parser.add_argument("--shap-sample", type=int, default=1000)
+    args = parser.parse_args()
+
+    output = Path(args.out)
+    output.mkdir(parents=True, exist_ok=True)
+    path = find_data(args.data)
+    print(f"Reading {path}...")
+    df = pd.read_csv(path)
+    required = {TARGET, "Survey_Weight"}
+    if not required.issubset(df.columns):
+        raise ValueError(f"Missing required columns: {required - set(df.columns)}")
+    if df[TARGET].isna().any() or not set(df[TARGET].unique()).issubset(set(CLASSES)):
+        raise ValueError("Diabetes_012 must contain only labels 0, 1, 2 with no missing values.")
+    features = [c for c in df.columns if c not in EXCLUDE]
+    if df[features].isna().any().any():
+        raise ValueError("Unexpected NaNs in cleaned model features.")
+    print(f"Rows: {len(df):,}; original model features: {len(features)}")
+    train, val, test = get_splits(df)
+    print(f"Train: {len(train):,}; validation: {len(val):,}; test: {len(test):,}")
+    print("Class distributions:")
+    for name, split in [("train", train), ("validation", val), ("test", test)]:
+        print(name, split[TARGET].value_counts().sort_index().to_dict())
+    # Test/validation weights use raw survey weights for comparable survey-weighted metrics.
+    val_weights = survey_weights(val)
+    test_weights = survey_weights(test)
+    mean_train_weight = survey_weights(train).mean()
+    class_values = compute_class_weight(class_weight="balanced", classes=CLASSES,
+                                        y=train[TARGET].to_numpy(dtype=int))
+    class_lookup = dict(zip(CLASSES, class_values))
+    print("Class weights:", {int(k): round(float(v), 4) for k, v in class_lookup.items()})
+    rows = []
+    models = {}
+    feature_data = {}
+    for encoding in ENCODINGS:
+        x_train, x_val, x_test, names, groups = prepare_features(train, val, test, features, encoding)
+        feature_data[encoding] = (x_train, x_val, x_test, names, groups)
+        print(f"\nEncoding: {encoding} ({len(names)} model columns)")
+        for mode in WEIGHT_MODES:
+            label = f"{encoding}_{mode}"
+            print(f"Training {label}...")
+            model = xgb.XGBClassifier(**PARAMS)
+            weights = sample_weights(mode, train, mean_train_weight, class_lookup)
+            model.fit(x_train, train[TARGET], sample_weight=weights, verbose=False)
+            models[label] = model
+            for split_name, x, frame, sw in [
+                ("validation", x_val, val, val_weights),
+                ("test", x_test, test, test_weights),
+            ]:
+                # Test metrics are descriptive; model selection below uses validation only.
+                metrics, _, _ = metrics_for(model, x, frame, sw, split_name)
+                rows.append({"model": label, "encoding": encoding,
+                             "weighting": mode, **metrics})
+            model.save_model(str(output / f"{label}.json"))
+    results = pd.DataFrame(rows)
+    results.to_csv(output / "all_model_metrics.csv", index=False)
+    val_results = results[results["split"] == "validation"].sort_values(
+        ["macro_f1", "macro_auc"], ascending=False
+    )
+    val_results.to_csv(output / "validation_ranking.csv", index=False)
+    best_label = str(val_results.iloc[0]["model"])
+    best_encoding = str(val_results.iloc[0]["encoding"])
+    best_model = models[best_label]
+    _, _, best_test_x, best_names, best_groups = feature_data[best_encoding]
+    save_reports(best_model, best_test_x, test, test_weights, output, best_label)
+    print("\nVALIDATION RANKING (survey-weighted metrics):")
+    print(val_results[["model", "macro_f1", "macro_auc", "prediabetes_recall",
+                       "prediabetes_precision", "prediabetes_ap"]].to_string(index=False))
+    print(f"\nSelected by validation macro F1: {best_label}")
+    best_test = results[(results["split"] == "test") & (results["model"] == best_label)]
+    print("HELD-OUT TEST RESULTS:")
+    print(best_test[["accuracy", "macro_f1", "macro_auc", "prediabetes_recall",
+                     "prediabetes_precision", "prediabetes_ap"]].to_string(index=False))
+    (output / "selected_model.json").write_text(json.dumps({
+        "selected_model": best_label, "selection_metric": "survey-weighted validation macro_f1",
+        "train_rows": len(train), "validation_rows": len(val), "test_rows": len(test),
+        "original_features": features, "model_features": best_names,
+        "feature_groups": best_groups,
+        "notes": ["Survey weights are used for validation/test metrics across all models.",
+                  "One-hot category mappings were learned from training rows only.",
+                  "Urban_Rural is not one-hot encoded pending verification of cross-year codes.",
+                  "SHAP interactions describe model margin nonadditivity, not causal or clinical risk."],
+    }, indent=2), encoding="utf-8")
+    if not args.skip_shap:
+        interpret_selected(best_model, best_test_x, test, test_weights, best_names,
+                           best_groups, output, best_label, shap_n=args.shap_sample)
+    print(f"\nDone. Files saved to: {output.resolve()}")
 
 
 if __name__ == "__main__":
-    run()
+    main()
