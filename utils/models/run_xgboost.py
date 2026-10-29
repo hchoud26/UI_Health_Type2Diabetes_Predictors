@@ -4,6 +4,7 @@ import sys
 import numpy as np
 import pandas as pd
 import xgboost as xgb
+import matplotlib.pyplot as plt
 
 from sklearn.metrics import (
     roc_auc_score,
@@ -14,6 +15,7 @@ from sklearn.metrics import (
 )
 from sklearn.utils.class_weight import compute_class_weight
 from sklearn.inspection import permutation_importance
+from sklearn.model_selection import train_test_split
 
 sys.path.append(str(Path(__file__).resolve().parent.parent.parent / "src"))
 sys.path.append(str(Path(__file__).resolve().parent))
@@ -111,11 +113,18 @@ def scoreModel(clf, xTest, yTest, wTest, label):
             sample_weight=wTest,
         )
 
+        classRecall = (
+            (wTest[(yTest == k) & (predictions == k)].sum())
+            / wTest[yTest == k].sum()
+        )
+
         print(f"Class {k} AUC: {classAuc:.4f}")
         print(f"Class {k} Average Precision: {classAP:.4f}")
+        print(f"Class {k} Recall: {classRecall:.4f}")
 
         results[f"AUC_class{k}"] = classAuc
         results[f"AP_class{k}"] = classAP
+        results[f"Recall_class{k}"] = classRecall
 
     return results
 
@@ -142,10 +151,7 @@ def getStratifiedSample(x, y, size):
     if len(x) <= size:
         return x.copy()
 
-    _, sampleIndices = __import__(
-        "sklearn.model_selection",
-        fromlist=["train_test_split"]
-    ).train_test_split(
+    _, sampleIndices = train_test_split(
         np.arange(len(x)),
         test_size=size,
         random_state=randomState,
@@ -155,12 +161,70 @@ def getStratifiedSample(x, y, size):
     return x.iloc[sampleIndices]
 
 
+def plotInteractions(sample, inter, featureCols, pairDf, label, outDir):
+    plotDir = outDir / f"{label}_plots"
+    plotDir.mkdir(parents=True, exist_ok=True)
+
+    # Diabetes class (class 2), excluding bias row/column
+    diabetesInter = inter[:, 2, :-1, :-1]
+
+    for _, pair in pairDf.head(5).iterrows():
+        featureA = pair["FeatureA"]
+        featureB = pair["FeatureB"]
+
+        i = featureCols.index(featureA)
+        j = featureCols.index(featureB)
+
+        # Signed SHAP interaction contributions
+        values = diabetesInter[:, i, j]
+
+        plt.figure(figsize=(8, 5))
+
+        scatter = plt.scatter(
+            sample[featureA],
+            values,
+            c=sample[featureB],
+            cmap="viridis",
+            alpha=0.5,
+            s=18,
+        )
+
+        plt.colorbar(scatter, label=featureB)
+
+        plt.axhline(
+            0,
+            color="red",
+            linestyle="--",
+            linewidth=1,
+        )
+
+        plt.xlabel(featureA)
+        plt.ylabel("Signed SHAP interaction (raw margin)")
+        plt.title(f"{featureA} x {featureB} ({label})")
+
+        plt.tight_layout()
+
+        filename = f"{featureA}_x_{featureB}.png"
+
+        plt.savefig(
+            plotDir / filename,
+            dpi=200,
+            bbox_inches="tight",
+        )
+
+        plt.close()
+
+    print(f"\nSaved interaction plots to {plotDir}")
+
+
 def analyzeModel(clf, xTest, yTest, wTest, featureCols, label, outDir):
     print(f"\n=== INTERPRETABILITY: {label} ===")
 
-    # Smaller held-out sample for permutation importance
+    # Held-out sample for permutation importance
     permX = getStratifiedSample(
-        xTest, yTest, min(permSampleSize, len(xTest))
+        xTest,
+        yTest,
+        min(permSampleSize, len(xTest)),
     )
 
     permY = yTest.loc[permX.index]
@@ -179,16 +243,26 @@ def analyzeModel(clf, xTest, yTest, wTest, featureCols, label, outDir):
         n_jobs=1,
     )
 
-    # Stratified sample for SHAP
+    # Stratified sample for SHAP analysis
     sample = getStratifiedSample(
-        xTest, yTest, min(shapSampleSize, len(xTest))
+        xTest,
+        yTest,
+        min(shapSampleSize, len(xTest)),
     )
 
     booster = clf.get_booster()
-    dm = xgb.DMatrix(sample, feature_names=featureCols)
+
+    dm = xgb.DMatrix(
+        sample,
+        feature_names=featureCols,
+    )
 
     print("Calculating SHAP contributions...")
-    contribs = booster.predict(dm, pred_contribs=True)
+
+    contribs = booster.predict(
+        dm,
+        pred_contribs=True,
+    )
 
     shapCols = {
         f"MeanAbsShap_class{k}":
@@ -205,45 +279,80 @@ def analyzeModel(clf, xTest, yTest, wTest, featureCols, label, outDir):
     })
 
     importance = importance.sort_values(
-        "PermAucDrop", ascending=False
+        "PermAucDrop",
+        ascending=False,
     )
 
     print("\nTop 15 features by permutation importance:")
-    print(importance.head(15).round(4).to_string(index=False))
+    print(
+        importance.head(15)
+        .round(4)
+        .to_string(index=False)
+    )
 
     # SHAP interaction values for diabetes class
     print("\nCalculating SHAP interactions...")
-    inter = booster.predict(dm, pred_interactions=True)
 
-    meanInter = np.abs(
-        inter[:, 2, :-1, :-1]
+    inter = booster.predict(
+        dm,
+        pred_interactions=True,
+    )
+
+    diabetesInter = inter[:, 2, :-1, :-1]
+
+    meanAbsInter = np.abs(
+        diabetesInter
     ).mean(axis=0)
 
-    np.fill_diagonal(meanInter, 0)
+    meanSignedInter = diabetesInter.mean(axis=0)
 
-    pairs = [
-        (featureCols[i], featureCols[j], meanInter[i, j])
-        for i in range(len(featureCols))
-        for j in range(i + 1, len(featureCols))
-    ]
+    # Remove self-interactions
+    np.fill_diagonal(meanAbsInter, 0)
 
-    pairDf = pd.DataFrame(
-        pairs,
-        columns=[
-            "FeatureA",
-            "FeatureB",
-            "MeanAbsInteraction",
-        ],
-    )
+    pairs = []
+
+    for i in range(len(featureCols)):
+        for j in range(i + 1, len(featureCols)):
+            values = diabetesInter[:, i, j]
+
+            pairs.append({
+                "FeatureA": featureCols[i],
+                "FeatureB": featureCols[j],
+                "MeanAbsInteraction": meanAbsInter[i, j],
+                "MeanSignedInteraction": meanSignedInter[i, j],
+                "PositiveFraction": np.mean(values > 0),
+                "NegativeFraction": np.mean(values < 0),
+            })
+
+    pairDf = pd.DataFrame(pairs)
 
     pairDf = pairDf.sort_values(
-        "MeanAbsInteraction", ascending=False
+        "MeanAbsInteraction",
+        ascending=False,
     )
 
-    print(f"\nTop 20 of {len(pairDf)} feature interactions:")
-    print(pairDf.head(20).round(4).to_string(index=False))
+    print(
+        f"\nTop 20 of {len(pairDf)} feature interactions "
+        "(diabetes class):"
+    )
 
-    # Save separate results for each model
+    print(
+        pairDf.head(20)
+        .round(4)
+        .to_string(index=False)
+    )
+
+    # Generate signed SHAP interaction plots
+    plotInteractions(
+        sample,
+        inter,
+        featureCols,
+        pairDf,
+        label,
+        outDir,
+    )
+
+    # Save results
     importance.to_csv(
         outDir / f"{label}_importance.csv",
         index=False,
@@ -264,10 +373,12 @@ def run():
         PROCESSED_DATA_DIR / "cleaned_diabetes_odd_years.csv"
     )
 
-    # BRFSS pooled survey weights
+    # Pool three survey years
     df["surveyWeight"] = df["Survey_Weight"] / numYears
+
     df["wNorm"] = (
-        df["surveyWeight"] / df["surveyWeight"].mean()
+        df["surveyWeight"]
+        / df["surveyWeight"].mean()
     )
 
     # Remove target leakage and bookkeeping columns
@@ -282,12 +393,13 @@ def run():
     ]
 
     featureCols = [
-        c for c in df.columns if c not in dropCols
+        c for c in df.columns
+        if c not in dropCols
     ]
 
     print(f"Using {len(featureCols)} features")
 
-    # Shared 70/30 stratified split
+    # Shared 70/30 stratified train-test split
     trainDf, testDf = getSplit(df)
 
     xTrain = trainDf[featureCols]
@@ -299,12 +411,15 @@ def run():
     wTrain = trainDf["wNorm"]
     wTest = testDf["wNorm"]
 
-    # Compute class weights using TRAINING DATA ONLY
+    # Calculate class weights using training data only
     wClass = getClassWeights(yTrain)
 
-    # Combine survey weights and class weights
+    # Combine survey and class weights
     wCombined = wTrain * wClass
-    wCombined = wCombined / wCombined.mean()
+
+    wCombined = (
+        wCombined / wCombined.mean()
+    )
 
     # Train four models
     print("\nTraining unweighted model...")
@@ -319,9 +434,6 @@ def run():
     print("\nTraining combined-weighted model...")
     clfCombined = fitModel(xTrain, yTrain, wCombined)
 
-    # Evaluate all models on the same weighted test set
-    results = []
-
     models = {
         "unweighted": clfPlain,
         "survey_weighted": clfSurvey,
@@ -329,15 +441,26 @@ def run():
         "combined_weighted": clfCombined,
     }
 
+    # Evaluate all models using the same survey-weighted test set
+    results = []
+
     for label, clf in models.items():
         results.append(
-            scoreModel(clf, xTest, yTest, wTest, label)
+            scoreModel(
+                clf,
+                xTest,
+                yTest,
+                wTest,
+                label,
+            )
         )
 
     outDir = PROCESSED_DATA_DIR / "xgb_results"
-    outDir.mkdir(parents=True, exist_ok=True)
+    outDir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
 
-    # Save model comparison
     resultsDf = pd.DataFrame(results)
 
     resultsDf.to_csv(
@@ -346,9 +469,12 @@ def run():
     )
 
     print("\n=== MODEL COMPARISON ===")
-    print(resultsDf.round(4).to_string(index=False))
+    print(
+        resultsDf.round(4)
+        .to_string(index=False)
+    )
 
-    # Interpret survey-weighted baseline
+    # Primary interpretation: survey-weighted model
     analyzeModel(
         clfSurvey,
         xTest,
@@ -359,7 +485,7 @@ def run():
         outDir,
     )
 
-    # Interpret combined-weighted model
+    # Sensitivity analysis: survey + class weights
     analyzeModel(
         clfCombined,
         xTest,
