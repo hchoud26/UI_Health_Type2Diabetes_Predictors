@@ -10,14 +10,17 @@ Optional:
     python runxgboost.py --skip-shap
 
 Requires: numpy, pandas, scikit-learn, xgboost, matplotlib.
-Outputs are saved to xgb_results/.
+Outputs are saved to results/xgb/ (RESULTS_DIR in src/config.py).
 """
 from __future__ import annotations
 
 import argparse
 import json
+import sys
 import warnings
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # repo root
 
 import matplotlib
 matplotlib.use("Agg")
@@ -25,6 +28,12 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import xgboost as xgb
+if not hasattr(xgb, "XGBClassifier"):
+    raise ImportError(
+        "'xgboost' resolved to the wrong thing: "
+        f"{getattr(xgb, '__file__', None) or list(getattr(xgb, '__path__', []))}. "
+        "Look for an xgboost.py file or xgboost/ folder in the repo, or reinstall xgboost in .venv."
+    )
 from sklearn.compose import ColumnTransformer
 from sklearn.inspection import permutation_importance
 from sklearn.metrics import (
@@ -34,6 +43,9 @@ from sklearn.metrics import (
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import OneHotEncoder, label_binarize
 from sklearn.utils.class_weight import compute_class_weight
+
+from src.config import RESULTS_DIR
+from utils.models.split import getSplit
 
 SEED = 42
 CLASSES = np.array([0, 1, 2])
@@ -74,10 +86,8 @@ def find_data(explicit: str | None) -> Path:
 
 
 def get_splits(df: pd.DataFrame):
-    # Same original 70/30 test split; validation comes ONLY from the 70% train portion.
-    train_val, test = train_test_split(
-        df, test_size=0.30, random_state=SEED, stratify=df[TARGET]
-    )
+    # Shared 70/30 split (utils/models/split.py); validation comes ONLY from the 70% train portion.
+    train_val, test = getSplit(df)
     train, val = train_test_split(
         train_val, test_size=0.20, random_state=SEED,
         stratify=train_val[TARGET]
@@ -345,7 +355,7 @@ def interpret_selected(model, x_test, test, test_weights, features, groups, outp
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", help="Path to cleaned_diabetes_odd_years.csv")
-    parser.add_argument("--out", default="xgb_results")
+    parser.add_argument("--out", default=str(RESULTS_DIR / "xgb"))
     parser.add_argument("--skip-shap", action="store_true")
     parser.add_argument("--shap-sample", type=int, default=1000)
     args = parser.parse_args()
