@@ -43,9 +43,10 @@ def run_model_evaluation(features, target="Diabetes_012", class_weight=None):
     # Scale real numbers; one-hot everything else (so codes like -1 or State FIPS
     # are not read as ordered numbers). drop="first" avoids perfect collinearity,
     # which matters because this model has no regularization.
-    prep = make_column_transformer(
+    reference = [X_train[c].mode()[0] for c in categorical]
+    prep = make_column_transformer (
         (StandardScaler(), numeric),
-        (OneHotEncoder(drop="first", handle_unknown="ignore", sparse_output=False), categorical),
+        (OneHotEncoder(drop=reference, handle_unknown="ignore", sparse_output=False), categorical),
         verbose_feature_names_out=False,
     )
 
