@@ -1,33 +1,34 @@
-"""Majority-class baseline for Diabetes_012 (0 = no diabetes, 1 = prediabetes, 2 = diabetes).
-"""
+"""Majority-class baseline for Diabetes_012 (0 = no diabetes, 1 = prediabetes, 2 = diabetes)."""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # repo root
+
 import pandas as pd
-from sklearn.model_selection import train_test_split
 from sklearn.dummy import DummyClassifier
 from sklearn.metrics import accuracy_score, recall_score
 
-from config import PROCESSED_DATA_DIR
+from src.config import PROCESSED_DATA_DIR
+from utils.models.split import getSplit
 
-# Load all years (2011-2015)
+TARGET = "Diabetes_012"
+
 df = pd.read_csv(PROCESSED_DATA_DIR / "cleaned_diabetes_odd_years.csv", low_memory=False)
-
-# Target built by clean_data.py: 0 = no diabetes, 1 = prediabetes, 2 = diabetes
-df = df.dropna(subset=["Diabetes_012"])
-y = df["Diabetes_012"].astype(int)
+df = df.dropna(subset=[TARGET])
 print("Class shares:")
-print(y.value_counts(normalize=True).sort_index().round(4))
+print(df[TARGET].astype(int).value_counts(normalize=True).sort_index().round(4))
+
+# Same shared 70/30 split every other model uses
+train_df, test_df = getSplit(df)
 
 # The baseline ignores the features, so any columns work as X
-X = df[["BMI", "Age_Group"]]
+cols = ["BMI", "Age_Group"]
+X_train, y_train = train_df[cols], train_df[TARGET].astype(int)
+X_test, y_test = test_df[cols], test_df[TARGET].astype(int)
 
-# Train/test split (stratify keeps the 3 class shares equal in both halves)
-X_train, X_test, y_train, y_test = train_test_split(
-    X, y, test_size=0.2, stratify=y, random_state=42)
-
-# Baseline: always predict the most common class
-baseline = DummyClassifier(strategy="most_frequent")
-baseline.fit(X_train, y_train)
+baseline = DummyClassifier(strategy="most_frequent").fit(X_train, y_train)
 guess = baseline.predict(X_test)
 
-print("\nAccuracy:", round(accuracy_score(y_test, guess), 3))
+print(f"\nTest rows: {len(y_test):,}")
+print("Accuracy:", round(accuracy_score(y_test, guess), 3))
 print("Recall per class [no, pre, diabetes]:",
       recall_score(y_test, guess, average=None, labels=[0, 1, 2]).round(3))

@@ -18,3 +18,5 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 
 DATA_DIR = ROOT_DIR / "data"
 PROCESSED_DATA_DIR = ROOT_DIR / "data" / "processed" # or wherever you store processed outputs
+RESULTS_DIR = ROOT_DIR / "results"   # use whatever your root variable is called
+RESULTS_DIR.mkdir(exist_ok=True)

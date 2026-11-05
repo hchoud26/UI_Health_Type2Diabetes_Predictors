@@ -1,13 +1,11 @@
 # utils/models/log_reg_UW.py
-
-import sys
-from pathlib import Path
-import pandas as pd
 import numpy as np
+import pandas as pd
 import matplotlib.pyplot as plt
 from IPython.display import display
 
-from sklearn.preprocessing import StandardScaler
+from sklearn.compose import make_column_transformer
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
 from sklearn.metrics import classification_report, confusion_matrix
@@ -15,97 +13,103 @@ from sklearn.metrics import classification_report, confusion_matrix
 from src.config import PROCESSED_DATA_DIR
 from utils.models.split import getSplit
 
-def run_model_evaluation(features, target="Diabetes_012"):
-    """
-    Chunk 1 helper: Loads data, applies feature selection and shared split,
-    trains the unregularized multinomial logistic regression model, and displays results.
-    """
-    # Load data
-    df = pd.read_csv(PROCESSED_DATA_DIR / "cleaned_diabetes_5yr.csv")
+NUMERIC = ["BMI", "Phys_Health_Days", "Ment_Health_Days", "Children"]
+# Same exclusions as run_xgboost.py so both models see the same inputs.
+# State alone adds ~50 one-hot columns and makes the unregularized fit very slow.
+EXCLUDE = {"State", "Survey_Weight", "Diabetes_Status", "SURVEY_YEAR"}
 
-    # Keep available features and drop NaNs
-    available_features = [c for c in features if c in df.columns]
-    model_df = df[available_features + [target]].dropna()
 
-    # Get shared train/test split
+def run_model_evaluation(features, target="Diabetes_012", class_weight=None):
+    """
+    Loads the odd-years data, applies the shared split, trains an unregularized
+    multinomial logistic regression, and displays results.
+    class_weight=None  -> unweighted (default, matches the section title)
+    class_weight="balanced" -> weighted variant
+    """
+    df = pd.read_csv(PROCESSED_DATA_DIR / "cleaned_diabetes_odd_years.csv")
+
+    available_features = [c for c in features if c in df.columns and c not in EXCLUDE]
+    model_df = df[available_features + [target]]
+    assert not model_df.isna().any().any(), "Cleaned file should have no NaN in model columns"
+
     train_df, test_df = getSplit(model_df)
+    X_train, y_train = train_df[available_features], train_df[target].astype(int)
+    X_test, y_test = test_df[available_features], test_df[target].astype(int)
+    print(f"Train: {len(X_train):,}  Test: {len(X_test):,}")
 
-    X_train = train_df[available_features]
-    y_train = train_df[target]
-    X_test = test_df[available_features]
-    y_test = test_df[target]
+    numeric = [c for c in NUMERIC if c in available_features]
+    categorical = [c for c in available_features if c not in numeric]
 
-    # Build Pipeline: Scaler + Unregularized Multinomial Logistic Regression
+    # Scale real numbers; one-hot everything else (so codes like -1 or State FIPS
+    # are not read as ordered numbers). drop="first" avoids perfect collinearity,
+    # which matters because this model has no regularization.
+    prep = make_column_transformer(
+        (StandardScaler(), numeric),
+        (OneHotEncoder(drop="first", handle_unknown="ignore", sparse_output=False), categorical),
+        verbose_feature_names_out=False,
+    )
+
     pipeline = Pipeline([
-        ('scaler', StandardScaler()),
-        ('log_reg', LogisticRegression(
-            penalty=None, 
-            solver='lbfgs', 
-            max_iter=2000, 
-            class_weight='balanced', 
-            random_state=42
-        ))
+        ("prep", prep),
+        ("log_reg", LogisticRegression(
+            C=np.inf,            # no regularization (replaces deprecated penalty=None)
+            solver="lbfgs",
+            max_iter=300,        # raise if you see a ConvergenceWarning AND the metrics look off
+            tol=1e-3,
+            class_weight=class_weight,
+            random_state=42,
+        )),
     ])
 
-    # Train and Evaluate
     pipeline.fit(X_train, y_train)
     y_pred = pipeline.predict(X_test)
 
-    # Format classification report into a rounded DataFrame
-    report_dict = classification_report(y_test, y_pred, zero_division=0, output_dict=True)
-    report_df = pd.DataFrame(report_dict).transpose().round(2)
-    conf_matrix = confusion_matrix(y_test, y_pred)
+    report_df = pd.DataFrame(
+        classification_report(y_test, y_pred, zero_division=0, output_dict=True)
+    ).transpose().round(2)
 
-    print("--- Multiclass Unregularized Logistic Regression Report ---")
+    label = "Weighted" if class_weight else "Unweighted"
+    print(f"--- Multiclass Unregularized Logistic Regression Report ({label}) ---")
     display(report_df)
-
     print("\n--- Confusion Matrix ---")
-    print(conf_matrix)
+    print(confusion_matrix(y_test, y_pred))
 
     return pipeline, available_features
 
 
-def run_odds_ratio_analysis(pipeline, available_features):
+def run_odds_ratio_analysis(pipeline, available_features, top_n=10):
     """
-    Chunk 2 helper: Extracts log-odds coefficients, converts to Odds Ratios,
-    displays top drivers, and plots the results.
+    Converts coefficients to odds ratios and shows the top drivers per class.
+    Numeric features are per 1 standard deviation; one-hot features are versus
+    that column's reference (first) category.
     """
-    log_reg_model = pipeline.named_steps['log_reg']
-    detected_classes = log_reg_model.classes_
+    log_reg_model = pipeline.named_steps["log_reg"]
+    classes = log_reg_model.classes_
+    feature_names = pipeline.named_steps["prep"].get_feature_names_out()
+    print(f"\nModel detected classes: {classes}")
 
-    print(f"\nModel detected classes: {detected_classes}")
-
-    # Create DataFrame of log-odds coefficients and convert to Odds Ratios (e^coef)
     log_odds_df = pd.DataFrame(
-        log_reg_model.coef_, 
-        columns=available_features, 
-        index=[f"Class {int(c)}" for c in detected_classes]
+        log_reg_model.coef_, columns=feature_names,
+        index=[f"Class {int(c)}" for c in classes],
     ).T
-
     odds_ratio_df = np.exp(log_odds_df)
 
-    # Print top drivers with greatest overall influence
-    for cls_label in odds_ratio_df.columns:
-        print(f"\n--- Top 10 Strongest Drivers of {cls_label} (Odds Ratios) ---")
-        extreme_features = log_odds_df[cls_label].abs().sort_values(ascending=False).head(10).index
-        display(odds_ratio_df.loc[extreme_features, cls_label])
+    for cls in odds_ratio_df.columns:
+        print(f"\n--- Top {top_n} Strongest Drivers of {cls} (Odds Ratios) ---")
+        top = log_odds_df[cls].abs().sort_values(ascending=False).head(top_n).index
+        display(odds_ratio_df.loc[top, cls])
 
-    # Plot Odds Ratios across classes
-    num_classes = len(detected_classes)
-    fig, axes = plt.subplots(1, num_classes, figsize=(6 * num_classes, 8), sharey=True)
-
-    if num_classes == 1:
-        axes = [axes]
-
+    fig, axes = plt.subplots(1, len(classes), figsize=(6 * len(classes), 8))
+    axes = np.atleast_1d(axes)
     colors = ["skyblue", "orange", "crimson"]
-
-    for i, cls_label in enumerate(odds_ratio_df.columns):
-        sorted_ors = odds_ratio_df[cls_label].sort_values()
-        axes[i].barh(sorted_ors.index, sorted_ors.values, color=colors[i % len(colors)])
-        axes[i].set_title(cls_label)
+    for i, cls in enumerate(odds_ratio_df.columns):
+        top = log_odds_df[cls].abs().sort_values(ascending=False).head(15).index
+        ors = odds_ratio_df.loc[top, cls].sort_values()
+        axes[i].barh(ors.index, ors.values, color=colors[i % len(colors)])
+        axes[i].set_title(f"{cls} (top 15)")
         axes[i].set_xlabel("Odds Ratio ($e^{\\beta}$)")
-        axes[i].axvline(x=1.0, color='grey', linestyle='--', linewidth=1)
+        axes[i].axvline(x=1.0, color="grey", linestyle="--", linewidth=1)
 
-    plt.suptitle("Odds Ratios Across Classes (Reference Line at 1.0 = No Effect)", fontsize=16)
+    plt.suptitle("Odds Ratios (Reference Line at 1.0 = No Effect)", fontsize=16)
     plt.tight_layout(rect=[0, 0.03, 1, 0.95])
     plt.show()
