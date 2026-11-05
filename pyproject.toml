@@ -18,6 +18,7 @@ dependencies = [
     "scikit-learn>=1.9.1",
     "seaborn>=0.13.2",
     "shap>=0.51.0",
+    "statsmodels>=0.15.0",
     "streamlit>=1.64.0",
     "tableone>=0.9.6",
     "xgboost>=3.2.0",
