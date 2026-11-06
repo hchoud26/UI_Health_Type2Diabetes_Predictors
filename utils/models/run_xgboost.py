@@ -41,7 +41,7 @@ from sklearn.metrics import (
     confusion_matrix, f1_score, recall_score, roc_auc_score,
 )
 from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import OneHotEncoder, label_binarize
+from sklearn.preprocessing import OneHotEncoder
 from sklearn.utils.class_weight import compute_class_weight
 
 from src.config import RESULTS_DIR
@@ -169,27 +169,33 @@ def sample_weights(mode, train, mean_train_weight, class_lookup):
     raise ValueError(mode)
 
 
-def metrics_for(model, x, frame, weights, prefix):
+def metrics_for(model, x, frame, weights, prefix, classes=CLASSES, class_names=CLASS_NAMES):
+    return prediction_metrics(
+        frame, weights, prefix, model.predict(x), model.predict_proba(x),
+        classes, class_names,
+    )
+
+
+def prediction_metrics(frame, weights, prefix, prediction, probabilities, classes, class_names):
     truth = frame[TARGET].to_numpy(dtype=int)
-    prediction = model.predict(x)
-    probabilities = model.predict_proba(x)
     row = {
         "split": prefix,
         "accuracy": accuracy_score(truth, prediction, sample_weight=weights),
-        "macro_f1": f1_score(truth, prediction, labels=CLASSES,
+        "macro_f1": f1_score(truth, prediction, labels=classes,
                              average="macro", sample_weight=weights, zero_division=0),
-        "macro_recall": recall_score(truth, prediction, labels=CLASSES,
+        "macro_recall": recall_score(truth, prediction, labels=classes,
                                      average="macro", sample_weight=weights, zero_division=0),
     }
     try:
         row["macro_auc"] = roc_auc_score(
-            truth, probabilities, labels=CLASSES, multi_class="ovr",
+            truth, probabilities[:, 1] if len(classes) == 2 else probabilities,
+            labels=classes, multi_class="ovr",
             average="macro", sample_weight=weights,
         )
     except ValueError:
         row["macro_auc"] = np.nan
-    binary = label_binarize(truth, classes=CLASSES)
-    for i, name in enumerate(["no_diabetes", "prediabetes", "diabetes"]):
+    for i, label in enumerate(class_names):
+        name = label.lower().replace(" ", "_")
         row[f"{name}_recall"] = recall_score(
             truth == i, prediction == i, sample_weight=weights, zero_division=0
         )
@@ -198,20 +204,20 @@ def metrics_for(model, x, frame, weights, prefix):
             np.sum(weights[prediction == i])
             if np.sum(weights[prediction == i]) > 0 else 0.0
         )
-        row[f"{name}_ap"] = average_precision_score(binary[:, i], probabilities[:, i], sample_weight=weights)
+        row[f"{name}_ap"] = average_precision_score(truth == i, probabilities[:, i], sample_weight=weights)
     return row, prediction, probabilities
 
 
-def save_reports(model, x_test, test, test_weights, output, label):
+def save_reports(model, x_test, test, test_weights, output, label, classes=CLASSES, class_names=CLASS_NAMES):
     y = test[TARGET].to_numpy(dtype=int)
     predicted = model.predict(x_test)
     report = classification_report(
-        y, predicted, labels=CLASSES, target_names=CLASS_NAMES,
+        y, predicted, labels=classes, target_names=class_names,
         sample_weight=test_weights, zero_division=0,
     )
     (output / f"{label}_classification_report.txt").write_text(report, encoding="utf-8")
-    cm = confusion_matrix(y, predicted, labels=CLASSES, sample_weight=test_weights)
-    pd.DataFrame(cm, index=CLASS_NAMES, columns=CLASS_NAMES).to_csv(
+    cm = confusion_matrix(y, predicted, labels=classes, sample_weight=test_weights)
+    pd.DataFrame(cm, index=class_names, columns=class_names).to_csv(
         output / f"{label}_confusion_matrix.csv"
     )
 
@@ -268,7 +274,11 @@ def interpret_selected(model, x_test, test, test_weights, features, groups, outp
     matrix = xgb.DMatrix(sample, feature_names=features)
     interaction = model.get_booster().predict(matrix, pred_interactions=True)
     p = len(features)
-    if interaction.shape == (len(sample), len(CLASSES), p + 1, p + 1):
+    if interaction.shape == (len(sample), p + 1, p + 1):
+        diabetes = interaction[:, :p, :p]
+    elif interaction.shape == (len(sample), 1, p + 1, p + 1):
+        diabetes = interaction[:, 0, :p, :p]
+    elif interaction.shape == (len(sample), len(CLASSES), p + 1, p + 1):
         diabetes = interaction[:, 2, :p, :p]
     elif interaction.shape == (len(sample), p + 1, p + 1, len(CLASSES)):
         diabetes = interaction[:, :p, :p, 2]
@@ -352,15 +362,103 @@ def interpret_selected(model, x_test, test, test_weights, features, groups, outp
         plt.close(fig)
 
 
+def save_predicted_odds_ratios(models, x_test, test, test_weights, output):
+    """Summarize binary predicted odds contrasts within observed subgroups."""
+    weights = pd.Series(test_weights, index=test.index)
+    comparisons = [
+        ("rq1_bp_odds_by_age", "High_BP", "Age_Group"),
+        ("rq2_cholesterol_odds_by_activity", "High_Chol", "Phys_Activity"),
+    ]
+    for filename, exposure, subgroup in comparisons:
+        required = {exposure, subgroup}
+        if exposure not in x_test.columns or not required.issubset(test.columns):
+            print(f"Skipping {filename}: required model features are missing.")
+            continue
+
+        # The cleaned BRFSS indicators use 1 = No and 2 = Yes.
+        valid_subgroup = test[subgroup].isin([1, 2]) if subgroup == "Phys_Activity" else test[subgroup].between(1, 13)
+        eligible = test[exposure].isin([1, 2]) & valid_subgroup
+        observed = test.loc[eligible, subgroup]
+        if observed.empty:
+            print(f"Skipping {filename}: no respondents with known codes.")
+            continue
+
+        x_no = x_test.loc[observed.index].assign(**{exposure: np.float32(1)})
+        x_yes = x_test.loc[observed.index].assign(**{exposure: np.float32(2)})
+        rows = []
+        for fit in ("survey_weighted", "class_weighted"):
+            model = models[f"onehot_{fit}"]
+            # A binary raw margin is log-odds, so this difference is log(OR).
+            log_or = pd.Series(
+                model.predict(x_yes, output_margin=True)
+                - model.predict(x_no, output_margin=True),
+                index=observed.index,
+            )
+            for level, group in observed.groupby(observed):
+                mean_log_or = np.average(log_or.loc[group.index], weights=weights.loc[group.index])
+                rows.append({
+                    "training_fit": fit,
+                    "exposure": exposure,
+                    "subgroup": subgroup,
+                    "subgroup_code": level,
+                    "test_rows": len(group),
+                    "predicted_OR_yes_vs_no": np.exp(mean_log_or),
+                })
+
+        table = pd.DataFrame(rows)
+        table.to_csv(output / f"{filename}.csv", index=False)
+        print(f"\nPredicted diabetes odds ratios: {exposure} (Yes = 2 vs. No = 1) by {subgroup}")
+        print(table.round(3).to_string(index=False))
+
+        fig, ax = plt.subplots(figsize=(8, 4))
+        for fit, group in table.groupby("training_fit", sort=False):
+            ax.plot(
+                group["subgroup_code"].astype(int).astype(str), group["predicted_OR_yes_vs_no"],
+                marker="o", label=fit.replace("_", " ").capitalize(),
+            )
+        ax.axhline(1, color="gray", linestyle="--", linewidth=1)
+        ax.set(
+            title=f"{exposure.replace('_', ' ')}: Yes vs. No",
+            xlabel=f"{subgroup.replace('_', ' ')} code",
+            ylabel="Predicted diabetes odds ratio",
+        )
+        if subgroup == "Phys_Activity":
+            activity_codes = sorted(table["subgroup_code"].unique())
+            ax.set_xticks(range(len(activity_codes)), [
+                "Active" if code == 1 else "Inactive" for code in activity_codes
+            ])
+            ax.set_xlabel("Physical activity")
+        ax.legend(frameon=False)
+        fig.tight_layout()
+        plot_path = output / f"{filename}.png"
+        fig.savefig(plot_path, dpi=160)
+        plt.close(fig)
+
+        # Display the saved figure inline even with the Agg backend.
+        try:
+            from IPython import get_ipython
+            from IPython.display import Image, display
+        except ImportError:
+            continue
+        if getattr(get_ipython(), "kernel", None) is not None:
+            display(Image(filename=str(plot_path)))
+
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", help="Path to cleaned_diabetes_odd_years.csv")
-    parser.add_argument("--out", default=str(RESULTS_DIR / "xgb"))
+    parser.add_argument("--out", help="Override the mode-specific results folder")
+    parser.add_argument("--binary", action="store_true", help="Exclude prediabetes")
+    parser.add_argument("--three-class-model", type=Path,
+                        help="Optional original one-hot model for binary test comparison")
     parser.add_argument("--skip-shap", action="store_true")
     parser.add_argument("--shap-sample", type=int, default=1000)
     args = parser.parse_args()
 
-    output = Path(args.out)
+    if args.three_class_model and not args.binary:
+        parser.error("--three-class-model requires --binary")
+    output = Path(args.out) if args.out else RESULTS_DIR / ("xgb_binary" if args.binary else "xgb")
     output.mkdir(parents=True, exist_ok=True)
     path = find_data(args.data)
     print(f"Reading {path}...")
@@ -375,6 +473,25 @@ def main():
         raise ValueError("Unexpected NaNs in cleaned model features.")
     print(f"Rows: {len(df):,}; original model features: {len(features)}")
     train, val, test = get_splits(df)
+    classes, class_names = CLASSES, CLASS_NAMES
+    params, encodings = PARAMS.copy(), ENCODINGS
+    if args.binary:
+        full_train, full_val, full_test = train, val, test
+
+        def binary_subset(frame):
+            subset = frame.loc[frame[TARGET].isin([0, 2])].copy()
+            subset[TARGET] = subset[TARGET].map({0: 0, 2: 1})
+            return subset
+
+        train, val, test = map(binary_subset, (train, val, test))
+        classes = np.array([0, 1])
+        class_names = ["No diabetes", "Diabetes"]
+        encodings = ["onehot"]
+        params.pop("num_class")
+        params.update(objective="binary:logistic", eval_metric="logloss")
+        print("Binary target: no diabetes = 0, diabetes = 1 (prediabetes excluded)")
+    focus = "diabetes" if args.binary else "prediabetes"
+    focus_metrics = [f"{focus}_{metric}" for metric in ("recall", "precision", "ap")]
     print(f"Train: {len(train):,}; validation: {len(val):,}; test: {len(test):,}")
     print("Class distributions:")
     for name, split in [("train", train), ("validation", val), ("test", test)]:
@@ -383,21 +500,21 @@ def main():
     val_weights = survey_weights(val)
     test_weights = survey_weights(test)
     mean_train_weight = survey_weights(train).mean()
-    class_values = compute_class_weight(class_weight="balanced", classes=CLASSES,
+    class_values = compute_class_weight(class_weight="balanced", classes=classes,
                                         y=train[TARGET].to_numpy(dtype=int))
     class_lookup = dict(zip(CLASSES, class_values))
     print("Class weights:", {int(k): round(float(v), 4) for k, v in class_lookup.items()})
     rows = []
     models = {}
     feature_data = {}
-    for encoding in ENCODINGS:
+    for encoding in encodings:
         x_train, x_val, x_test, names, groups = prepare_features(train, val, test, features, encoding)
         feature_data[encoding] = (x_train, x_val, x_test, names, groups)
         print(f"\nEncoding: {encoding} ({len(names)} model columns)")
         for mode in WEIGHT_MODES:
             label = f"{encoding}_{mode}"
             print(f"Training {label}...")
-            model = xgb.XGBClassifier(**PARAMS)
+            model = xgb.XGBClassifier(**params)
             weights = sample_weights(mode, train, mean_train_weight, class_lookup)
             model.fit(x_train, train[TARGET], sample_weight=weights, verbose=False)
             models[label] = model
@@ -406,7 +523,7 @@ def main():
                 ("test", x_test, test, test_weights),
             ]:
                 # Test metrics are descriptive; model selection below uses validation only.
-                metrics, _, _ = metrics_for(model, x, frame, sw, split_name)
+                metrics, _, _ = metrics_for(model, x, frame, sw, split_name, classes, class_names)
                 rows.append({"model": label, "encoding": encoding,
                              "weighting": mode, **metrics})
             model.save_model(str(output / f"{label}.json"))
@@ -420,15 +537,33 @@ def main():
     best_encoding = str(val_results.iloc[0]["encoding"])
     best_model = models[best_label]
     _, _, best_test_x, best_names, best_groups = feature_data[best_encoding]
-    save_reports(best_model, best_test_x, test, test_weights, output, best_label)
+    save_reports(best_model, best_test_x, test, test_weights, output, best_label, classes, class_names)
     print("\nVALIDATION RANKING (survey-weighted metrics):")
-    print(val_results[["model", "macro_f1", "macro_auc", "prediabetes_recall",
-                       "prediabetes_precision", "prediabetes_ap"]].to_string(index=False))
+    print(val_results[["model", "macro_f1", "macro_auc", *focus_metrics]].to_string(index=False))
     print(f"\nSelected by validation macro F1: {best_label}")
     best_test = results[(results["split"] == "test") & (results["model"] == best_label)]
     print("HELD-OUT TEST RESULTS:")
-    print(best_test[["accuracy", "macro_f1", "macro_auc", "prediabetes_recall",
-                     "prediabetes_precision", "prediabetes_ap"]].to_string(index=False))
+    print(best_test[["accuracy", "macro_f1", "macro_auc", *focus_metrics]].to_string(index=False))
+    if args.three_class_model:
+        _, _, original_test, _, _ = prepare_features(
+            full_train, full_val, full_test, features, "onehot"
+        )
+        original_test = original_test.loc[test.index]
+        original = xgb.XGBClassifier()
+        original.load_model(str(args.three_class_model))
+        diabetes_scores = original.predict_proba(original_test)[:, 2]
+        original_metrics, _, _ = prediction_metrics(
+            test, test_weights, "test", (original.predict(original_test) == 2).astype(int),
+            np.column_stack((1 - diabetes_scores, diabetes_scores)), classes, class_names,
+        )
+        comparison = pd.DataFrame([
+            best_test.iloc[0].to_dict(),
+            {"model": "original_three_class", **original_metrics},
+        ])
+        columns = ["model", "accuracy", "macro_f1", "macro_auc", *focus_metrics]
+        comparison[columns].to_csv(output / "binary_test_comparison.csv", index=False)
+        print("\nHELD-OUT COMPARISON ON THE SAME BINARY COHORT:")
+        print(comparison[columns].to_string(index=False))
     (output / "selected_model.json").write_text(json.dumps({
         "selected_model": best_label, "selection_metric": "survey-weighted validation macro_f1",
         "train_rows": len(train), "validation_rows": len(val), "test_rows": len(test),
@@ -439,6 +574,8 @@ def main():
                   "Urban_Rural is not one-hot encoded pending verification of cross-year codes.",
                   "SHAP interactions describe model margin nonadditivity, not causal or clinical risk."],
     }, indent=2), encoding="utf-8")
+    if args.binary:
+        save_predicted_odds_ratios(models, best_test_x, test, test_weights, output)
     if not args.skip_shap:
         interpret_selected(best_model, best_test_x, test, test_weights, best_names,
                            best_groups, output, best_label, shap_n=args.shap_sample)
