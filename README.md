@@ -1,155 +1,116 @@
-# UI_Health_2026: Type 2 Diabetes Predictor
+# UI Health 2026 | Type 2 Diabetes Predictors
 
-This repository contains a data science pipeline and interactive UI dashboard designed to analyze and predict Type 2 Diabetes risk metrics. 
+This project uses Behavioral Risk Factor Surveillance System (BRFSS) survey data from 2011, 2013, and 2015 to compare diabetes-status models and study how health, lifestyle, and demographic features interact. The repository also includes a Streamlit dashboard.
 
-To ensure identical dependencies and lightning-fast execution across all collaborator machines, this project uses **uv** by Astral as our unified environment and package coordinator.
+## Start here
 
----
+Pull the latest `main` before modeling. Commit `eb11fc2` introduced the shared modeling dataset and train/validation/test split. From the repository root, after saving any local work you want to keep:
 
-## 🚀 Quick Start & Installation
-
-Do not use standard `pip install` or `conda` commands. Follow the platform-specific steps below to install `uv` and spin up your environment.
-
-### 1. Install uv
-
-#### 🪟 Windows (PowerShell)
-Open a standard Windows PowerShell terminal and run:
-```powershell
-winget install --id=astral-sh.uv -e
-```
-*Note: Once installation finishes, **completely close and restart your terminal** to refresh system paths.*
-
-#### 🍏 macOS (Terminal)
-Open your terminal and use Homebrew:
 ```bash
-brew install uv
-```
-
----
-
-### 2. Project Workspace Setup
-
-Navigate into your cloned repository directory. The tracking layout must be initialized exactly matching the repository state.
-
-#### Define the Project App Structure
-If setting up a fresh directory layout from scratch, run:
-```bash
-uv init --name UI_Health_2026 --app
-```
-
-#### Pin the Python Environment
-We strictly target **Python 3.11** for stable data science library optimization and model compilation:
-```bash
-uv python pin 3.11
-```
-*(If Python 3.11 is missing from your system, `uv` automatically downloads and isolates it locally in less than 2 seconds).*
-
----
-
-### 3. Synchronize Dependencies (`uv sync`)
-
-To spin up your local virtual environment and ensure your packages match the master blueprint exactly, run:
-```bash
+git switch main
+git pull --ff-only
 uv sync
 ```
 
-**What this does behind the scenes:**
-- Creates a local, isolated, and anonymous virtual environment folder named `.venv/` inside your project root.
-- Synchronizes every framework declared in `pyproject.toml` and locked down by `uv.lock`.
-- Automatically deletes or prunes unused libraries from your environment to match upstream Git updates cleanly.
+Start new modeling branches from the updated `main`. For branches based on the previous data pipeline, bring over the analysis changes you still need and adapt them to the new schema.
 
----
+The project uses Python 3.11 and `uv`. If you need to install `uv`, use `winget install --id=astral-sh.uv -e` on Windows or `brew install uv` on macOS. When adding a dependency with `uv add`, commit both `pyproject.toml` and `uv.lock`.
 
-### 4. Adding or Modifying Libraries
+## Build the shared dataset
 
-If your specific development path requires adding additional analytic tools, do not edit `pyproject.toml` manually. Use the declarative `add` interface:
+If you need to build the intermediate file, download the [BRFSS raw data](https://www.kaggle.com/datasets/cdc/behavioral-risk-factor-surveillance-system), extract the annual CSV files into `data/`, and run:
+
 ```bash
-uv add package_name
+uv run python -m utils.cleaning.clean_data
 ```
-*Example for dashboard customization and notebooks:*
+
+Once `data/processed/cleaned_diabetes_odd_years.csv` exists, build the modeling file:
+
 ```bash
-uv add plotly jupyter
+uv run python -m utils.cleaning.final_data
 ```
-This updates the package manifest automatically, resolves background dependency matrices, and updates the `uv.lock` file instantly.
 
----
+Every model uses `data/processed/final_diabetes.csv`. The file contains 36 model features and six target or metadata columns. The target, `Diabetes_012`, uses 0 for no diabetes (including pregnancy-only diabetes), 1 for prediabetes, and 2 for diabetes. Keep raw data, generated datasets, and `.venv/` local.
 
-## 💻 Running the Application Workflow
+### Verify your build
 
-Because `uv` operates dynamically without global environment switching hurdles, you run all application scripts or analytics interfaces cleanly through the `uv run` layer.
+The expected shape for `eb11fc2` is **887,588 rows × 42 columns**. The `split` column should have these counts:
 
-#### To execute a baseline Python script:
+| Split | Rows |
+| --- | ---: |
+| `train` | 497,048 |
+| `val` | 124,263 |
+| `test` | 266,277 |
+
+If your shape or split counts differ, flag the mismatch before modeling.
+
+## Codebook and preprocessing
+
+Use the [data key](docs/DATA_KEY.md) for column definitions, category labels, and reference groups in analyses and slides. Use [`src/codebook.py`](src/codebook.py) for the model feature list.
+
+- Yes/no features use 0/1 coding, with 1 marking the risk-coded level. This corrects the previous 1/2 coding used in odds-ratio analyses.
+- `Age_Group`, `Income`, `Education`, `General_Health`, and `Smoker_Status` have three ordered levels (0, 1, 2), with higher codes corresponding to higher risk-coded categories.
+- Race, marital status, employment, and housing use dummy columns with fixed reference groups. Source Race code 4 is multiracial, non-Hispanic, and code 5 is Hispanic. The mappings agree across [2011 `_RACEGR2`](https://www.cdc.gov/brfss/annual_data/2011/pdf/CODEBOOK11_LLCP.pdf#page=163), [2013 `_RACEGR3`](https://www.cdc.gov/brfss/annual_data/2013/pdf/2013_calculated_variables_version15.pdf#page=17), and [2015 `_RACEGR3`](https://www.cdc.gov/brfss/annual_data/2015/pdf/2015_calculated_variables_version4.pdf#page=17).
+- Rows with any unknown answer were excluded without imputation. About 18% of rows were removed, with little change in the overall class and survey-year mix.
+- `Smoker` was removed because it overlaps with `Smoker_Status`. `Urban_Rural` was removed because its coding differed across survey years.
+
+| Previous column | Final column |
+| --- | --- |
+| `Phys_Activity` | `Phys_Inactive` |
+| `Health_Coverage` | `No_Coverage` |
+| `Fruit_Consum` | `Low_Fruit` |
+| `Veg_Consum` | `Low_Veg` |
+| `Sex` | `Male` |
+
+## Run models on the shared split
+
+In new scripts and notebooks, load the final CSV, get the features from the codebook, and use the split assignments already stored in the file. Keep those assignments for every run and reserve the test set for final evaluation.
+
+```python
+import pandas as pd
+
+from src.codebook import model_features
+from utils.models.split import splitsFromColumn
+
+df = pd.read_csv("data/processed/final_diabetes.csv")
+features = model_features()
+train, val, test = splitsFromColumn(df)
+```
+
+The baseline, logistic regression, and XGBoost scripts now use this workflow.
+
 ```bash
-uv run python train_model.py
+uv run python -m utils.models.baseline
+uv run python -m utils.models.log_reg_UW
+uv run python -m utils.models.run_xgboost
 ```
 
-#### To spin up the interactive Streamlit UI dashboard interface:
-```bash
-uv run streamlit run app.py
-```
+The model comparison code lives in [`utils/models/compare_models.py`](utils/models/compare_models.py).
 
----
+### Notebooks and dashboard
 
-## 📓 Running Jupyter Notebooks & Selecting the Kernel
+In VS Code, open the notebook and select the project's `.venv` kernel. Run `uv sync` if an import is missing. For browser-based Jupyter, run `uv run jupyter notebook`. To launch the dashboard, run `uv run streamlit run app.py`.
 
-If you are used to Conda, selecting a kernel in `uv` follows the exact same workflow—the kernel interpreter simply lives locally inside your project's `.venv/` folder.
+| Notebook | Use |
+| --- | --- |
+| `final_notebook.ipynb` | Project background and analysis walkthrough. Some saved outputs and codebook notes still refer to the earlier dataset and need refreshing. |
+| `notebooks/Model_Comparison_final.ipynb` | Shared-split model comparison. Run the three-class XGBoost command above first to generate `results/xgb/final_*.json`. The notebook refits logistic regression and evaluates both model families on the same 266,277 test rows. |
 
-### Selecting the Kernel in VS Code (Cell-by-Cell Execution)
-1. Open your project folder in **VS Code**.
-2. Open your `.ipynb` notebook file.
-3. In the top-right corner of the notebook editor, click **Select Kernel** (it may say *No Kernel* or show a default Python version).
-4. Click **Python Environments...** from the dropdown menu.
-5. Select the interpreter labeled **`.venv (UI_Health_2026)`** or pointing directly to `.\.venv\Scripts\python.exe` (Windows) or `./.venv/bin/python` (macOS).
+## Preliminary results and next steps
 
-Once selected, you can click into any individual code cell or highlight specific lines and press `Shift + Enter` to run them instantly using your isolated `uv` environment.
+The comparison notebook reports ROC AUC and average precision (AP) on the shared test set, with separate sample and survey-weighted summaries. These are the saved sample results for the unweighted models:
 
-### Running Notebooks via Terminal
-If you prefer using the browser-based Jupyter Notebook dashboard:
-```bash
-uv run jupyter notebook
-```
-`uv` automatically binds your project's local dependencies to the notebook session behind the scenes.
+| Model | Macro AUC | Diabetes AUC | Diabetes AP | Prediabetes AUC | Prediabetes AP |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Logistic regression | 0.781 | 0.825 | 0.418 | 0.699 | 0.034 |
+| XGBoost | 0.786 | 0.831 | 0.437 | 0.703 | 0.035 |
 
----
+The estimated unweighted macro AUC gap (XGBoost minus logistic regression) was 0.0058, with a 95% bootstrap interval of [0.0047, 0.0069]. The class-balanced pair both round to 0.773 macro AUC. The working plan is to use logistic regression for the primary odds-ratio analysis and XGBoost as a nonlinear comparison.
 
-## 🔌 Activating the Environment (Optional)
+Prediabetes made up 1.75% of the test rows. Both unweighted models had prediabetes AUC near 0.70, AP near 0.035, and zero prediabetes recall under argmax predictions. Report prediabetes separately as a weak result.
 
-You do **not** need to activate the environment to run code when using `uv run`. However, if you prefer a traditional terminal workflow where the environment prompt stays locked onto the command line, run:
+### Remaining analysis
 
-#### 🪟 Windows (PowerShell)
-```powershell
-.venv\Scripts\Activate.ps1
-```
-
-#### 🍏 macOS / Linux
-```bash
-source .venv/bin/activate
-```
-
-*To leave the virtual environment at any time, simply type `deactivate`.*
-
----
-
-## 🔒 Source Control & Data Integrity (`.gitignore`)
-
-- **Virtual Environments:** The `.venv/` folder contains local binaries and machine-specific cache files. It is strictly banned from source tracking via `.gitignore`.
-- **Lock Files:** You **MUST** commit both `pyproject.toml` and `uv.lock` changes to your branch.
-- **Patient & Training Datasets:** To respect privacy guidelines and repository size constraints, all `.csv`, `.xlsx`, and binary `.pkl` pipeline export files are excluded from tracking. Ensure your training data is stored safely inside your local directory structure without committing it.
-
-## 📁 Dataset Setup & Local Configuration
-
-Because the BRFSS dataset is large, raw `.csv` and `.zip` files are excluded from Git tracking via `.gitignore`. Every collaborator must download and place the data locally.
-
-### 1. Download & Place Raw Data
-1. Download the BRFSS dataset from Kaggle: [Behavioral Risk Factor Surveillance System](https://www.kaggle.com/datasets/cdc/behavioral-risk-factor-surveillance-system).
-2. Create a folder named `data/` in the root directory of this repository (if it doesn't already exist).
-3. Unzip the dataset files directly into the `data/` directory:
-   ```text
-   UI_Health_Type2Diabetes_Predictors/
-   ├── data/
-   │   ├── 2015.csv (or unzipped raw files)
-   │   └── .gitkeep
-   ├── src/
-   │   └── ui_health_2026/
-   │       └── config.py
-   ...
+- Estimate logistic regression interaction odds ratios for `High_BP × Age_Group`, `High_Chol × Phys_Inactive`, and `Smoker_Status × Phys_Inactive`.
+- Refit on the shared split after excluding `Kidney_Disease`, `Heart_Disease`, `Stroke`, `General_Health`, `Phys_Health_Days`, and `Ment_Health_Days`. Compare the key odds ratios to see how sensitive they are to excluding features that may reflect consequences of diabetes.
+- Replace the outdated Race verification note in `src/codebook.py` and regenerate the data key so it records the confirmed CDC mappings.
