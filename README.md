@@ -1,10 +1,18 @@
-# UI Health 2026 | Type 2 Diabetes Predictors
+# UI Health 2026 | Diabetes Status and Risk Factor Interactions
 
-This project uses Behavioral Risk Factor Surveillance System (BRFSS) survey data from 2011, 2013, and 2015 to compare diabetes-status models and study how health, lifestyle, and demographic features interact. The repository also includes a Streamlit dashboard.
+This project uses Behavioral Risk Factor Surveillance System (BRFSS) survey responses from 2011, 2013, and 2015 to predict **self-reported diabetes status** and study how clinical, lifestyle, and demographic factors work together. The project covers data harmonization, exploratory analysis, model training and evaluation, interpretation, and a Streamlit dashboard.
+
+## Research questions
+
+1. How well can models distinguish no diabetes, prediabetes, and diabetes? Does XGBoost improve discrimination enough to change which model we use for the primary analysis?
+2. Do associations differ across groups? We focus on high blood pressure by age group, high cholesterol by physical inactivity, and smoking status by physical inactivity.
+3. Do the main associations persist when we exclude features that may reflect existing diabetes or its complications?
+
+An additive risk score provides a motivating example for testing interactions. BRFSS measures predictors and reported diabetes status in a cross-sectional survey. The target cannot establish diabetes subtype or predict who will develop diabetes in the future, and model associations cannot establish causality.
 
 ## Start here
 
-Pull the latest `main` before modeling. Commit `eb11fc2` introduced the shared modeling dataset and train/validation/test split. From the repository root, after saving any local work you want to keep:
+Use Python 3.11 and `uv`. Install `uv` with `winget install --id=astral-sh.uv -e` on Windows or `brew install uv` on macOS. From the repository root, update `main` and sync dependencies:
 
 ```bash
 git switch main
@@ -12,9 +20,19 @@ git pull --ff-only
 uv sync
 ```
 
-Start new modeling branches from the updated `main`. For branches based on the previous data pipeline, bring over the analysis changes you still need and adapt them to the new schema.
+In VS Code, select the project's `.venv` kernel for notebooks. To open Jupyter from the terminal, run `uv run jupyter notebook`. When adding dependencies with `uv add`, commit both `pyproject.toml` and `uv.lock`.
 
-The project uses Python 3.11 and `uv`. If you need to install `uv`, use `winget install --id=astral-sh.uv -e` on Windows or `brew install uv` on macOS. When adding a dependency with `uv add`, commit both `pyproject.toml` and `uv.lock`.
+## Data and study cohort
+
+The pipeline starts with the annual survey files so source variables and recodes are traceable. The 2011, 2013, and 2015 files retain key measures such as high blood pressure, high cholesterol, and fruit and vegetable consumption that were unavailable in the intermediate extraction for 2012 and 2014. Difficulty walking was excluded because it was unavailable in 2011.
+
+| Stage | Role |
+| --- | --- |
+| Raw annual CSVs in `data/` | Source survey responses and survey weights |
+| `data/processed/cleaned_diabetes_odd_years.csv` | Intermediate file with harmonized names, survey-specific missing codes, and derived fields |
+| `data/processed/final_diabetes.csv` | Modeling cohort with 36 features, target and metadata, and fixed split assignments |
+
+The test set is approximately 84.62% no diabetes, 1.75% prediabetes, and 13.63% diabetes. That imbalance makes per-class performance essential.
 
 ## Build the shared dataset
 
@@ -34,7 +52,7 @@ Every model uses `data/processed/final_diabetes.csv`. The file contains 36 model
 
 ### Verify your build
 
-The expected shape for `eb11fc2` is **887,588 rows × 42 columns**. The `split` column should have these counts:
+The expected shape is **887,588 rows × 42 columns**. The `split` column should have these counts:
 
 | Split | Rows |
 | --- | ---: |
@@ -51,7 +69,7 @@ Use the [data key](docs/DATA_KEY.md) for column definitions, category labels, an
 - Yes/no features use 0/1 coding, with 1 marking the risk-coded level. This corrects the previous 1/2 coding used in odds-ratio analyses.
 - `Age_Group`, `Income`, `Education`, `General_Health`, and `Smoker_Status` have three ordered levels (0, 1, 2), with higher codes corresponding to higher risk-coded categories.
 - Race, marital status, employment, and housing use dummy columns with fixed reference groups. Source Race code 4 is multiracial, non-Hispanic, and code 5 is Hispanic. The mappings agree across [2011 `_RACEGR2`](https://www.cdc.gov/brfss/annual_data/2011/pdf/CODEBOOK11_LLCP.pdf#page=163), [2013 `_RACEGR3`](https://www.cdc.gov/brfss/annual_data/2013/pdf/2013_calculated_variables_version15.pdf#page=17), and [2015 `_RACEGR3`](https://www.cdc.gov/brfss/annual_data/2015/pdf/2015_calculated_variables_version4.pdf#page=17).
-- Rows with any unknown answer were excluded without imputation. About 18% of rows were removed, with little change in the overall class and survey-year mix.
+- The final build excludes rows with remaining unknown answers and adds no imputation at that stage. About 18% of intermediate rows were removed, with little change in the overall class and survey-year mix. The intermediate notebook documentation describes upstream numeric median fills, so this final-stage rule should be read separately from upstream cleaning.
 - `Smoker` was removed because it overlaps with `Smoker_Status`. `Urban_Rural` was removed because its coding differed across survey years.
 
 | Previous column | Final column |
@@ -62,9 +80,15 @@ Use the [data key](docs/DATA_KEY.md) for column definitions, category labels, an
 | `Veg_Consum` | `Low_Veg` |
 | `Sex` | `Male` |
 
-## Run models on the shared split
+## Analysis workflow
 
-In new scripts and notebooks, load the final CSV, get the features from the codebook, and use the split assignments already stored in the file. Keep those assignments for every run and reserve the test set for final evaluation.
+1. **Explore the cohort.** Inspect class balance, survey-year coverage, missing-answer exclusions, and the distributions of clinical, lifestyle, and demographic features. Use the generated data key to interpret groups and reference levels.
+2. **Establish a baseline.** A majority-class classifier predicts no diabetes for everyone. It reaches 84.6% test accuracy while recalling zero prediabetes and diabetes cases.
+3. **Fit and compare models.** Multinomial logistic regression estimates associations for each outcome relative to no diabetes. XGBoost checks whether a nonlinear model improves discrimination. The comparison notebook evaluates both on the same test rows using macro and per-class ROC AUC, average precision, and class-level precision and recall. It reports sample and survey-weighted metrics separately.
+4. **Interpret the fits.** Logistic regression odds ratios compare a binary 1 with 0, an ordinal one-level increase, a numeric one-standard-deviation increase, or a dummy category with its reference. XGBoost uses permutation importance, SHAP, and binary predicted-odds contrasts. These explain fitted model behavior.
+5. **Check robustness.** The binary XGBoost analysis excludes prediabetes within each existing split and compares the binary fit with the three-class model on the same eligible test rows. The planned sensitivity analysis asks whether key logistic regression odds ratios hold after removing potentially downstream health features.
+
+### Use the shared split in code
 
 ```python
 import pandas as pd
@@ -77,26 +101,30 @@ features = model_features()
 train, val, test = splitsFromColumn(df)
 ```
 
-The baseline, logistic regression, and XGBoost scripts now use this workflow.
+The stratified split is stored in the CSV. Use the training rows for fitting and the validation rows for model selection. XGBoost tests unweighted, survey-weighted, class-weighted, and combined training variants and ranks them by survey-weighted validation macro F1. Survey weighting accounts for the survey sample design in the reported metrics, while class weighting gives rare outcome classes greater influence during fitting.
+
+### Run the analysis and dashboard
 
 ```bash
 uv run python -m utils.models.baseline
-uv run python -m utils.models.log_reg_UW
 uv run python -m utils.models.run_xgboost
+uv run python -m utils.models.run_xgboost --binary --three-class-model results/xgb/final_class_weighted.json
+uv run streamlit run app.py
 ```
 
-The model comparison code lives in [`utils/models/compare_models.py`](utils/models/compare_models.py).
+Run the three-class XGBoost command first. It saves models and evaluation files under `results/xgb/`; binary artifacts go under `results/xgb_binary/`. Fit logistic regression through the final notebook or import `run_model_evaluation` from `utils.models.log_reg_UW`.
 
-### Notebooks and dashboard
-
-In VS Code, open the notebook and select the project's `.venv` kernel. Run `uv sync` if an import is missing. For browser-based Jupyter, run `uv run jupyter notebook`. To launch the dashboard, run `uv run streamlit run app.py`.
-
-| Notebook | Use |
+| Where to look | What it covers |
 | --- | --- |
-| `final_notebook.ipynb` | Project background and analysis walkthrough. Some saved outputs and codebook notes still refer to the earlier dataset and need refreshing. |
-| `notebooks/Model_Comparison_final.ipynb` | Shared-split model comparison. Run the three-class XGBoost command above first to generate `results/xgb/final_*.json`. The notebook refits logistic regression and evaluates both model families on the same 266,277 test rows. |
+| [`final_notebook.ipynb`](final_notebook.ipynb) | Project walkthrough, baseline, XGBoost, logistic regression, and interpretation |
+| [`notebooks/Model_Comparison_final.ipynb`](notebooks/Model_Comparison_final.ipynb) | Like-for-like three-class evaluation and paired bootstrap AUC comparison. Requires the saved three-class XGBoost models. |
+| [`docs/DATA_KEY.md`](docs/DATA_KEY.md) | Generated column definitions, source codes, missingness, and reference groups |
+| [`src/codebook.py`](src/codebook.py) | Canonical feature definitions and grouped recodes |
+| [`utils/cleaning/`](utils/cleaning/) | Annual-file harmonization and final dataset generation |
+| [`utils/models/`](utils/models/) | Split loading, baseline, logistic regression, XGBoost, and comparison helpers |
+| [`app.py`](app.py) | Streamlit dashboard entry point |
 
-## Preliminary results and next steps
+## Findings
 
 The comparison notebook reports ROC AUC and average precision (AP) on the shared test set, with separate sample and survey-weighted summaries. These are the saved sample results for the unweighted models:
 
@@ -109,8 +137,12 @@ The estimated unweighted macro AUC gap (XGBoost minus logistic regression) was 0
 
 Prediabetes made up 1.75% of the test rows. Both unweighted models had prediabetes AUC near 0.70, AP near 0.035, and zero prediabetes recall under argmax predictions. Report prediabetes separately as a weak result.
 
-### Remaining analysis
+For the exploratory binary XGBoost run, the validation-selected combined-weighted model recovered more diabetes cases on the filtered test set (survey-weighted recall 0.769 versus 0.609 for the three-class comparison) with lower precision (0.321 versus 0.364). The two models are compared on the same 261,608 eligible test rows.
 
-- Estimate logistic regression interaction odds ratios for `High_BP × Age_Group`, `High_Chol × Phys_Inactive`, and `Smoker_Status × Phys_Inactive`.
-- Refit on the shared split after excluding `Kidney_Disease`, `Heart_Disease`, `Stroke`, `General_Health`, `Phys_Health_Days`, and `Ment_Health_Days`. Compare the key odds ratios to see how sensitive they are to excluding features that may reflect consequences of diabetes.
-- Replace the outdated Race verification note in `src/codebook.py` and regenerate the data key so it records the confirmed CDC mappings.
+## Limitations and remaining analysis
+
+- Complete-case filtering at the final stage can change who is represented even when overall class and year proportions are similar.
+- Prediabetes is rare and self-reported. Treat its discrimination, precision, and recall as separate from diabetes performance.
+- The shared split is a held-out sample from the pooled survey years. Generalization to later years or a clinical cohort remains untested.
+- Estimate explicit logistic regression interaction terms for blood pressure × age, cholesterol × inactivity, and smoking status × inactivity. Compare subgroup odds ratios with uncertainty.
+- Refit without kidney disease, heart disease, stroke, general health, and the physical and mental health day counts. Compare the key odds ratios on the same split.
