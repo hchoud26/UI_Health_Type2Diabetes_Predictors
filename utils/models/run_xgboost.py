@@ -1,13 +1,16 @@
 """Compare numeric-coded and selectively one-hot-encoded XGBoost models.
 
 Run from the repository root:
-    uv run python runxgboost.py
+    uv run python utils/models/run_xgboost.py
 Or:
-    python runxgboost.py
+    python utils/models/run_xgboost.py
 
 Optional:
-    python runxgboost.py --data path/to/cleaned_diabetes_odd_years.csv
-    python runxgboost.py --skip-shap
+    python utils/models/run_xgboost.py --data path/to/final_diabetes.csv
+    python utils/models/run_xgboost.py --binary
+    python utils/models/run_xgboost.py --skip-shap
+
+Reads data/processed/final_diabetes.csv (built by utils/cleaning/final_data.py).
 
 Requires: numpy, pandas, scikit-learn, xgboost, matplotlib.
 Outputs are saved to results/xgb/ (RESULTS_DIR in src/config.py).
@@ -34,29 +37,26 @@ if not hasattr(xgb, "XGBClassifier"):
         f"{getattr(xgb, '__file__', None) or list(getattr(xgb, '__path__', []))}. "
         "Look for an xgboost.py file or xgboost/ folder in the repo, or reinstall xgboost in .venv."
     )
-from sklearn.compose import ColumnTransformer
 from sklearn.inspection import permutation_importance
 from sklearn.metrics import (
     accuracy_score, average_precision_score, classification_report,
     confusion_matrix, f1_score, recall_score, roc_auc_score,
 )
 from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import OneHotEncoder
 from sklearn.utils.class_weight import compute_class_weight
 
+from src.codebook import feature_groups
 from src.config import RESULTS_DIR
-from utils.models.split import getSplit
+from utils.models.split import splitsFromColumn
 
 SEED = 42
 CLASSES = np.array([0, 1, 2])
 CLASS_NAMES = ["No diabetes", "Prediabetes", "Diabetes"]
 TARGET = "Diabetes_012"
-EXCLUDE = {TARGET, "Diabetes_Status", "SURVEY_YEAR", "State", "Survey_Weight", "surveyWeight", "wNorm"}
-NOMINAL = ["Race", "Employment", "Marital", "Housing", "Smoker_Status"]
-# Urban_Rural is deliberately excluded until cross-year coding is verified.
-# If verified, add "Urban_Rural" to NOMINAL.
+EXCLUDE = {TARGET, "Diabetes_Status", "SURVEY_YEAR", "State", "Survey_Weight", "surveyWeight", "wNorm", "split"}
 WEIGHT_MODES = ["unweighted", "survey_weighted", "class_weighted", "combined_weighted"]
-ENCODINGS = ["numeric", "onehot"]
+# final_diabetes.csv is already fully encoded (0/1, 0/1/2 and dummy columns), so there is one encoding.
+ENCODINGS = ["final"]
 PARAMS = dict(
     n_estimators=100, max_depth=5, learning_rate=0.1,
     objective="multi:softprob", num_class=3, random_state=SEED,
@@ -71,79 +71,31 @@ def find_data(explicit: str | None) -> Path:
             raise FileNotFoundError(f"Data file not found: {path}")
         return path
     candidates = [
-        Path("data/processed/cleaned_diabetes_odd_years.csv"),
-        Path("data/processed_data/cleaned_diabetes_odd_years.csv"),
-        Path("processed_data/cleaned_diabetes_odd_years.csv"),
-        Path("cleaned_diabetes_odd_years.csv"),
+        Path("data/processed/final_diabetes.csv"),
+        Path("data/processed_data/final_diabetes.csv"),
+        Path("processed_data/final_diabetes.csv"),
+        Path("final_diabetes.csv"),
     ]
     for candidate in candidates:
         if candidate.is_file():
             return candidate
-    matches = list(Path(".").rglob("cleaned_diabetes_odd_years.csv"))
+    matches = list(Path(".").rglob("final_diabetes.csv"))
     if len(matches) == 1:
         return matches[0]
-    raise FileNotFoundError("Could not uniquely locate cleaned_diabetes_odd_years.csv. Pass --data PATH.")
-
-
-def get_splits(df: pd.DataFrame):
-    # Shared 70/30 split (utils/models/split.py); validation comes ONLY from the 70% train portion.
-    train_val, test = getSplit(df)
-    train, val = train_test_split(
-        train_val, test_size=0.20, random_state=SEED,
-        stratify=train_val[TARGET]
-    )
-    return train.copy(), val.copy(), test.copy()
-
-
-def make_encoder():
-    # sklearn versions differ in the sparse argument name.
-    try:
-        return OneHotEncoder(handle_unknown="ignore", sparse_output=False, dtype=np.float32)
-    except TypeError:
-        return OneHotEncoder(handle_unknown="ignore", sparse=False, dtype=np.float32)
+    raise FileNotFoundError("Could not uniquely locate final_diabetes.csv. Pass --data PATH.")
 
 
 def prepare_features(train, val, test, features, encoding):
-    # Explicit unknown categories (-1) remain their own indicator when one-hot encoded.
-    # We also treat -1 as missing for non-one-hot numeric-coded categories, so it
-    # cannot be interpreted as an ordered value below valid categories.
-    nominal = [c for c in NOMINAL if c in features]
-    numeric = [c for c in features if c not in nominal]
-    if encoding == "numeric":
-        # Reproduce the existing numeric-coded baseline exactly.
-        return (
-            train[features].astype(np.float32),
-            val[features].astype(np.float32),
-            test[features].astype(np.float32),
-            list(features),
-            {c: [c] for c in features},
-        )
-
-    # Fit category definitions on TRAIN ONLY. Unknown (-1) is treated as a
-    # distinct category; unseen categories at validation/test time are ignored.
-    transformer = ColumnTransformer(
-        transformers=[("nominal", make_encoder(), nominal),
-                      ("numeric", "passthrough", numeric)],
-        remainder="drop", sparse_threshold=0,
-        verbose_feature_names_out=False,
+    # final_diabetes.csv is already fully encoded: 0/1 binaries pointing toward risk, 0/1/2 ordinals and
+    # dummy columns for nominal features (Race_*, Marital_*, ...). Nothing to fit, so no leakage risk.
+    # `groups` maps each ORIGINAL feature (e.g. Race) to its model columns for grouped gain / SHAP.
+    return (
+        train[features].astype(np.float32),
+        val[features].astype(np.float32),
+        test[features].astype(np.float32),
+        list(features),
+        feature_groups(features),
     )
-    x_train = transformer.fit_transform(train[features])
-    x_val = transformer.transform(val[features])
-    x_test = transformer.transform(test[features])
-    columns = list(transformer.get_feature_names_out())
-    # Build original-feature groups, using the fitted encoder's output widths.
-    groups = {}
-    encoder = transformer.named_transformers_["nominal"]
-    offset = 0
-    for original, categories in zip(nominal, encoder.categories_):
-        groups[original] = columns[offset:offset + len(categories)]
-        offset += len(categories)
-    for original in numeric:
-        groups[original] = [original]
-    def as_frame(values, index):
-        return pd.DataFrame(np.asarray(values, dtype=np.float32), columns=columns, index=index)
-    return (as_frame(x_train, train.index), as_frame(x_val, val.index),
-            as_frame(x_test, test.index), columns, groups)
 
 
 def survey_weights(df):
@@ -231,6 +183,15 @@ def sample_stratified(x, y, n):
     return x.iloc[subset].copy()
 
 
+def feature_values(frame, name, groups):
+    """One value per row for an original feature. Dummy groups (e.g. Race_*) become
+    0 = reference group, 1..k = each dummy column, so they can be plotted on one axis."""
+    cols = groups[name]
+    if cols == [name]:
+        return frame[name]
+    return pd.Series((frame[cols].to_numpy() * np.arange(1, len(cols) + 1)).sum(axis=1), index=frame.index)
+
+
 def interpret_selected(model, x_test, test, test_weights, features, groups, output, label,
                        shap_n=1000, permutation_n=3000):
     folder = output / f"{label}_plots"
@@ -314,8 +275,9 @@ def interpret_selected(model, x_test, test, test_weights, features, groups, outp
     # Scatter plots for the five strongest original-feature interactions.
     for rank, (magnitude, a, b, pair) in enumerate(ranked[:5], 1):
         fig, ax = plt.subplots(figsize=(8, 5))
-        plotted = ax.scatter(test.loc[sample.index, a], pair,
-                             c=test.loc[sample.index, b], s=13, alpha=0.4,
+        sample_rows = test.loc[sample.index]
+        plotted = ax.scatter(feature_values(sample_rows, a, groups), pair,
+                             c=feature_values(sample_rows, b, groups), s=13, alpha=0.4,
                              cmap="viridis", rasterized=True)
         fig.colorbar(plotted, ax=ax, label=b)
         ax.axhline(0, color="gray", linewidth=1)
@@ -362,37 +324,33 @@ def interpret_selected(model, x_test, test, test_weights, features, groups, outp
         plt.close(fig)
 
 
+OR_LABELS = {"Age_Group": {0: "18-44", 1: "45-64", 2: "65+"},
+             "Phys_Inactive": {0: "Active", 1: "Inactive"}}
+
+
 def save_predicted_odds_ratios(models, x_test, test, test_weights, output):
-    """Summarize binary predicted odds contrasts within observed subgroups."""
+    """Predicted diabetes odds ratio (exposure 1 vs 0) within observed subgroups. Binary mode only."""
     weights = pd.Series(test_weights, index=test.index)
     comparisons = [
         ("rq1_bp_odds_by_age", "High_BP", "Age_Group"),
-        ("rq2_cholesterol_odds_by_activity", "High_Chol", "Phys_Activity"),
+        ("rq2_cholesterol_odds_by_activity", "High_Chol", "Phys_Inactive"),
     ]
     for filename, exposure, subgroup in comparisons:
-        required = {exposure, subgroup}
-        if exposure not in x_test.columns or not required.issubset(test.columns):
+        if exposure not in x_test.columns or subgroup not in test.columns:
             print(f"Skipping {filename}: required model features are missing.")
             continue
 
-        # The cleaned BRFSS indicators use 1 = No and 2 = Yes.
-        valid_subgroup = test[subgroup].isin([1, 2]) if subgroup == "Phys_Activity" else test[subgroup].between(1, 13)
-        eligible = test[exposure].isin([1, 2]) & valid_subgroup
-        observed = test.loc[eligible, subgroup]
-        if observed.empty:
-            print(f"Skipping {filename}: no respondents with known codes.")
-            continue
-
-        x_no = x_test.loc[observed.index].assign(**{exposure: np.float32(1)})
-        x_yes = x_test.loc[observed.index].assign(**{exposure: np.float32(2)})
+        observed = test[subgroup]  # final_diabetes.csv has no unknown codes
+        x_no = x_test.assign(**{exposure: np.float32(0)})
+        x_yes = x_test.assign(**{exposure: np.float32(1)})
         rows = []
         for fit in ("survey_weighted", "class_weighted"):
-            model = models[f"onehot_{fit}"]
+            model = models[f"final_{fit}"]
             # A binary raw margin is log-odds, so this difference is log(OR).
             log_or = pd.Series(
                 model.predict(x_yes, output_margin=True)
                 - model.predict(x_no, output_margin=True),
-                index=observed.index,
+                index=test.index,
             )
             for level, group in observed.groupby(observed):
                 mean_log_or = np.average(log_or.loc[group.index], weights=weights.loc[group.index])
@@ -401,33 +359,26 @@ def save_predicted_odds_ratios(models, x_test, test, test_weights, output):
                     "exposure": exposure,
                     "subgroup": subgroup,
                     "subgroup_code": level,
+                    "subgroup_label": OR_LABELS[subgroup][level],
                     "test_rows": len(group),
                     "predicted_OR_yes_vs_no": np.exp(mean_log_or),
                 })
 
         table = pd.DataFrame(rows)
         table.to_csv(output / f"{filename}.csv", index=False)
-        print(f"\nPredicted diabetes odds ratios: {exposure} (Yes = 2 vs. No = 1) by {subgroup}")
+        print(f"\nPredicted diabetes odds ratios: {exposure} (1 vs. 0) by {subgroup}")
         print(table.round(3).to_string(index=False))
 
         fig, ax = plt.subplots(figsize=(8, 4))
         for fit, group in table.groupby("training_fit", sort=False):
-            ax.plot(
-                group["subgroup_code"].astype(int).astype(str), group["predicted_OR_yes_vs_no"],
-                marker="o", label=fit.replace("_", " ").capitalize(),
-            )
+            ax.plot(group["subgroup_label"], group["predicted_OR_yes_vs_no"],
+                    marker="o", label=fit.replace("_", " ").capitalize())
         ax.axhline(1, color="gray", linestyle="--", linewidth=1)
         ax.set(
-            title=f"{exposure.replace('_', ' ')}: Yes vs. No",
-            xlabel=f"{subgroup.replace('_', ' ')} code",
+            title=f"{exposure.replace('_', ' ')}: 1 vs. 0",
+            xlabel=subgroup.replace("_", " "),
             ylabel="Predicted diabetes odds ratio",
         )
-        if subgroup == "Phys_Activity":
-            activity_codes = sorted(table["subgroup_code"].unique())
-            ax.set_xticks(range(len(activity_codes)), [
-                "Active" if code == 1 else "Inactive" for code in activity_codes
-            ])
-            ax.set_xlabel("Physical activity")
         ax.legend(frameon=False)
         fig.tight_layout()
         plot_path = output / f"{filename}.png"
@@ -444,10 +395,9 @@ def save_predicted_odds_ratios(models, x_test, test, test_weights, output):
             display(Image(filename=str(plot_path)))
 
 
-
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data", help="Path to cleaned_diabetes_odd_years.csv")
+    parser.add_argument("--data", help="Path to final_diabetes.csv")
     parser.add_argument("--out", help="Override the mode-specific results folder")
     parser.add_argument("--binary", action="store_true", help="Exclude prediabetes")
     parser.add_argument("--three-class-model", type=Path,
@@ -472,7 +422,7 @@ def main():
     if df[features].isna().any().any():
         raise ValueError("Unexpected NaNs in cleaned model features.")
     print(f"Rows: {len(df):,}; original model features: {len(features)}")
-    train, val, test = get_splits(df)
+    train, val, test = splitsFromColumn(df)
     classes, class_names = CLASSES, CLASS_NAMES
     params, encodings = PARAMS.copy(), ENCODINGS
     if args.binary:
@@ -486,7 +436,6 @@ def main():
         train, val, test = map(binary_subset, (train, val, test))
         classes = np.array([0, 1])
         class_names = ["No diabetes", "Diabetes"]
-        encodings = ["onehot"]
         params.pop("num_class")
         params.update(objective="binary:logistic", eval_metric="logloss")
         print("Binary target: no diabetes = 0, diabetes = 1 (prediabetes excluded)")
@@ -502,7 +451,7 @@ def main():
     mean_train_weight = survey_weights(train).mean()
     class_values = compute_class_weight(class_weight="balanced", classes=classes,
                                         y=train[TARGET].to_numpy(dtype=int))
-    class_lookup = dict(zip(CLASSES, class_values))
+    class_lookup = dict(zip(classes, class_values))
     print("Class weights:", {int(k): round(float(v), 4) for k, v in class_lookup.items()})
     rows = []
     models = {}
@@ -546,7 +495,7 @@ def main():
     print(best_test[["accuracy", "macro_f1", "macro_auc", *focus_metrics]].to_string(index=False))
     if args.three_class_model:
         _, _, original_test, _, _ = prepare_features(
-            full_train, full_val, full_test, features, "onehot"
+            full_train, full_val, full_test, features, "final"
         )
         original_test = original_test.loc[test.index]
         original = xgb.XGBClassifier()
@@ -570,8 +519,8 @@ def main():
         "original_features": features, "model_features": best_names,
         "feature_groups": best_groups,
         "notes": ["Survey weights are used for validation/test metrics across all models.",
-                  "One-hot category mappings were learned from training rows only.",
-                  "Urban_Rural is not one-hot encoded pending verification of cross-year codes.",
+                  "Train/val/test rows come from the shared `split` column in final_diabetes.csv.",
+                  "Binary features are 0/1 pointing toward risk; ordinals are 0/1/2 with higher = higher risk.",
                   "SHAP interactions describe model margin nonadditivity, not causal or clinical risk."],
     }, indent=2), encoding="utf-8")
     if args.binary:

@@ -5,48 +5,54 @@ import matplotlib.pyplot as plt
 from IPython.display import display
 
 from sklearn.compose import make_column_transformer
-from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
 from sklearn.metrics import classification_report, confusion_matrix
 
 from src.config import PROCESSED_DATA_DIR
-from utils.models.split import getSplit
+from src.codebook import NON_FEATURES
+from utils.models.split import splitsFromColumn
 
 NUMERIC = ["BMI", "Phys_Health_Days", "Ment_Health_Days", "Children"]
-# Same exclusions as run_xgboost.py so both models see the same inputs.
-# State alone adds ~50 one-hot columns and makes the unregularized fit very slow.
-EXCLUDE = {"State", "Survey_Weight", "Diabetes_Status", "SURVEY_YEAR"}
+# Target, weights, ids and the split column are never features (same set run_xgboost.py excludes).
+EXCLUDE = set(NON_FEATURES)
 
 
-def run_model_evaluation(features, target="Diabetes_012", class_weight=None):
+def run_model_evaluation(features, target="Diabetes_012", class_weight=None, verbose=True):
     """
-    Loads the odd-years data, applies the shared split, trains an unregularized
+    Loads final_diabetes.csv, uses the shared split column, trains an unregularized
     multinomial logistic regression, and displays results.
     class_weight=None  -> unweighted (default, matches the section title)
     class_weight="balanced" -> weighted variant
+    verbose=False -> train quietly (no report or confusion matrix); used by utils/models/compare_models.py
     """
-    df = pd.read_csv(PROCESSED_DATA_DIR / "cleaned_diabetes_odd_years.csv")
+    df = pd.read_csv(PROCESSED_DATA_DIR / "final_diabetes.csv")
 
-    available_features = [c for c in features if c in df.columns and c not in EXCLUDE]
-    model_df = df[available_features + [target]]
-    assert not model_df.isna().any().any(), "Cleaned file should have no NaN in model columns"
+    # Fail loudly: silently dropping a misspelled or renamed feature would change the model unnoticed.
+    missing = [c for c in features if c not in df.columns]
+    if missing:
+        raise ValueError(f"Not in final_diabetes.csv: {missing}")
+    available_features = [c for c in features if c not in EXCLUDE]
+    model_df = df[available_features + [target, "split"]]
+    assert not model_df.isna().any().any(), "Final file should have no NaN in model columns"
 
-    train_df, test_df = getSplit(model_df)
+    # Train rows only, so this model sees exactly the rows XGBoost trains on; test rows are identical for all models.
+    train_df, _, test_df = splitsFromColumn(model_df)
     X_train, y_train = train_df[available_features], train_df[target].astype(int)
     X_test, y_test = test_df[available_features], test_df[target].astype(int)
-    print(f"Train: {len(X_train):,}  Test: {len(X_test):,}")
+    if verbose:
+        print(f"Train: {len(X_train):,}  Test: {len(X_test):,}")
 
+    # Scale only the real numbers. Everything else in final_diabetes.csv is already coded
+    # (0/1 pointing toward risk, 0/1/2 ordinals, or dummy columns with a fixed reference group),
+    # so it passes through untouched. Re-one-hot-encoding would pick the most common value as the
+    # reference and could flip an odds ratio's direction.
     numeric = [c for c in NUMERIC if c in available_features]
-    categorical = [c for c in available_features if c not in numeric]
-
-    # Scale real numbers; one-hot everything else (so codes like -1 or State FIPS
-    # are not read as ordered numbers). drop="first" avoids perfect collinearity,
-    # which matters because this model has no regularization.
-    reference = [X_train[c].mode()[0] for c in categorical]
-    prep = make_column_transformer (
+    passthrough = [c for c in available_features if c not in numeric]
+    prep = make_column_transformer(
         (StandardScaler(), numeric),
-        (OneHotEncoder(drop=reference, handle_unknown="ignore", sparse_output=False), categorical),
+        ("passthrough", passthrough),
         verbose_feature_names_out=False,
     )
 
@@ -63,6 +69,8 @@ def run_model_evaluation(features, target="Diabetes_012", class_weight=None):
     ])
 
     pipeline.fit(X_train, y_train)
+    if not verbose:
+        return pipeline, available_features
     y_pred = pipeline.predict(X_test)
 
     report_df = pd.DataFrame(
@@ -80,9 +88,10 @@ def run_model_evaluation(features, target="Diabetes_012", class_weight=None):
 
 def run_odds_ratio_analysis(pipeline, available_features, top_n=10):
     """
-    Converts coefficients to odds ratios and shows the top drivers per class.
-    Numeric features are per 1 standard deviation; one-hot features are versus
-    that column's reference (first) category.
+    Converts coefficients to odds ratios and shows the top drivers of each class VERSUS class 0
+    (no diabetes). Numeric features are per 1 standard deviation; binary features are 1 vs 0
+    (1 points toward risk); 0/1/2 ordinals are per one step up; dummy columns are vs their
+    reference group (see docs/DATA_KEY.md).
     """
     log_reg_model = pipeline.named_steps["log_reg"]
     classes = log_reg_model.classes_
@@ -93,14 +102,18 @@ def run_odds_ratio_analysis(pipeline, available_features, top_n=10):
         log_reg_model.coef_, columns=feature_names,
         index=[f"Class {int(c)}" for c in classes],
     ).T
+    # Unregularized multinomial coefficients are only identified up to a shift shared by all
+    # classes, so express each class relative to class 0 before exponentiating.
+    log_odds_df = log_odds_df.sub(log_odds_df["Class 0"], axis=0).drop(columns="Class 0")
     odds_ratio_df = np.exp(log_odds_df)
 
     for cls in odds_ratio_df.columns:
-        print(f"\n--- Top {top_n} Strongest Drivers of {cls} (Odds Ratios) ---")
+        print(f"\n--- Top {top_n} Strongest Drivers of {cls} vs Class 0 (Odds Ratios) ---")
         top = log_odds_df[cls].abs().sort_values(ascending=False).head(top_n).index
         display(odds_ratio_df.loc[top, cls])
 
-    fig, axes = plt.subplots(1, len(classes), figsize=(6 * len(classes), 8))
+    n_panels = len(odds_ratio_df.columns)
+    fig, axes = plt.subplots(1, n_panels, figsize=(6 * n_panels, 8))
     axes = np.atleast_1d(axes)
     colors = ["skyblue", "orange", "crimson"]
     for i, cls in enumerate(odds_ratio_df.columns):

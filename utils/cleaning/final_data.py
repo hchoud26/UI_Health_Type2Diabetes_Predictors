@@ -1,0 +1,158 @@
+"""Build the FINAL model-ready dataset from the cleaned BRFSS CSV.
+
+Run from the repo root (after utils.cleaning.clean_data):
+    uv run python -m utils.cleaning.final_data
+
+Reads   data/processed/cleaned_diabetes_odd_years.csv
+Writes  data/processed/final_diabetes.csv   (what every model should load)
+        docs/DATA_KEY.md                    (generated data key for the README / slides)
+
+What it does: recodes every binary to 0/1 pointing toward risk, regroups ordinals to 3 ordered
+groups, turns nominals into dummies, removes unknowns so no model ever sees NaN or -1, and
+assigns the shared train/val/test split (utils/models/split.py). All definitions live in src/codebook.py.
+"""
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+sys.path.append(str(ROOT_DIR))
+
+from src.codebook import BINARY, EXCLUDED, NOMINAL, NON_FEATURES, NUMERIC, ORDINAL
+from src.config import PROCESSED_DATA_DIR
+from sklearn.model_selection import train_test_split
+
+from utils.models.split import getSplit, randomState, testSize
+
+VAL_FRACTION_OF_TRAIN = 0.20  # same carve-out run_xgboost's get_splits used
+
+INPUT = PROCESSED_DATA_DIR / "cleaned_diabetes_odd_years.csv"
+OUTPUT = PROCESSED_DATA_DIR / "final_diabetes.csv"
+KEY_PATH = ROOT_DIR / "docs" / "DATA_KEY.md"
+
+# Unknown handling (a column's "unknown" = any raw code not in its recode, incl. clean_data's -1):
+#   share <= this  -> drop those rows (cheap, keeps every column honest)
+#   share >  this  -> fill with the most common group among TRAIN rows only
+DROP_IF_UNKNOWN_UP_TO = 0.08
+
+
+def recode_from_groups(groups):
+    return {raw: key for key, _, raws in groups for raw in raws}
+
+
+def build():
+    df = pd.read_csv(INPUT)
+    print(f"Read {len(df):,} rows from {INPUT.name}")
+
+    # -- 1. recode every categorical column; anything outside its map becomes NaN (unknown) ------
+    recodes = {src: s["recode"] for src, s in BINARY.items()}
+    recodes.update({src: recode_from_groups(s["groups"]) for src, s in ORDINAL.items()})
+    recodes.update({src: recode_from_groups(s["groups"]) for src, s in NOMINAL.items()})
+    recoded = pd.DataFrame({src: df[src].map(rc) for src, rc in recodes.items()})
+
+    # -- 2. unknowns: drop rows for rare ones ------------------------------------------------------
+    share = recoded.isna().mean()
+    drop_cols = share[(share > 0) & (share <= DROP_IF_UNKNOWN_UP_TO)].index
+    keep = ~recoded[drop_cols].isna().any(axis=1)
+    print(f"Dropping {(~keep).sum():,} rows ({(~keep).mean():.2%}) with an unknown in a rare-unknown column")
+    df, recoded = df[keep].reset_index(drop=True), recoded[keep].reset_index(drop=True)
+
+    # -- 3. shared split, then fill the remaining unknowns using TRAIN rows only -----------------
+    # Same convention as before: 70/30 via getSplit, then validation comes ONLY from the 70% train part.
+    train_val, test = getSplit(df[["Diabetes_012"]])
+    train, val = train_test_split(train_val, test_size=VAL_FRACTION_OF_TRAIN, random_state=randomState,
+                                  stratify=train_val["Diabetes_012"])
+    split = pd.Series("train", index=df.index)
+    split.loc[val.index] = "val"
+    split.loc[test.index] = "test"
+
+    actions = {}
+    for src in recoded.columns:
+        if src in drop_cols:
+            actions[src] = "rows with unknown dropped"
+        elif recoded[src].isna().any():
+            mode = recoded.loc[split == "train", src].mode().iloc[0]
+            mode = mode if isinstance(mode, str) else int(mode)
+            recoded[src] = recoded[src].fillna(mode)
+            actions[src] = f"unknown filled with most common group in train ({mode})"
+        else:
+            actions[src] = "no unknowns"
+
+    # -- 4. assemble the final frame ---------------------------------------------------------------
+    out = df[["Diabetes_012", "Diabetes_Status", "Survey_Weight", "SURVEY_YEAR", "State"]].copy()
+    out["split"] = split
+    for col in NUMERIC:
+        out[col] = df[col]
+    for src, s in BINARY.items():
+        out[s["final"]] = recoded[src].astype(int)
+    for src, s in ORDINAL.items():
+        out[s["final"]] = recoded[src].astype(int)
+    for src, s in NOMINAL.items():
+        for name, _, _ in s["groups"]:
+            if name != s["reference"]:
+                out[f"{s['prefix']}_{name}"] = (recoded[src] == name).astype(int)
+
+    assert not out.isna().any().any(), "NaN left in final data"
+    for s in BINARY.values():
+        assert set(out[s["final"]].unique()) <= {0, 1}
+    return out, share, actions
+
+
+def md_table(header, rows):
+    lines = ["| " + " | ".join(header) + " |", "|" + "|".join("---" for _ in header) + "|"]
+    lines += ["| " + " | ".join(str(c) for c in r) + " |" for r in rows]
+    return "\n".join(lines)
+
+
+def write_key(out, share, actions):
+    parts = ["# Data key: final_diabetes.csv",
+             "_Generated by `utils/cleaning/final_data.py` from `src/codebook.py`. Do not edit by hand._\n",
+             f"- Rows: {len(out):,}; columns: {out.shape[1]}",
+             f"- Split: stratified on `Diabetes_012`, random_state={randomState}; test {testSize:.0%} (getSplit), "
+             f"val = {VAL_FRACTION_OF_TRAIN:.0%} of the remaining train. Read the `split` column.",
+             "- Binary columns: 1 points toward risk. Ordinal columns: higher number = higher expected risk.\n"]
+
+    parts.append("## Binary features (0 / 1)")
+    parts.append(md_table(["Column", "1 means", "0 means", "Source", "Description", "Unknown handling"], [
+        [s["final"], s["one"], s["zero"], s["raw"], s["desc"], actions[src]] for src, s in BINARY.items()]))
+
+    parts.append("\n## Ordinal features (0 / 1 / 2)")
+    for src, s in ORDINAL.items():
+        parts.append(f"\n**{s['final']}**: {s['desc']} (source `{s['raw']}`; unknowns: {actions[src]})\n")
+        parts.append(md_table(["Final", "Label", "Raw codes", "Raw meaning"], [
+            [k, label, ", ".join(map(str, raws)), "; ".join(f"{r}={s['raw_labels'][r]}" for r in raws)]
+            for k, label, raws in s["groups"]]))
+
+    parts.append("\n## Nominal features (dummy columns; reference group has no column)")
+    for src, s in NOMINAL.items():
+        parts.append(f"\n**{src}**: {s['desc']} (source `{s['raw']}`; reference = `{s['reference']}`; "
+                     f"unknowns: {actions[src]})\n")
+        parts.append(md_table(["Group", "Label", "Raw codes", "Column"], [
+            [n, label, ", ".join(map(str, raws)),
+             "(reference)" if n == s["reference"] else f"{s['prefix']}_{n}"] for n, label, raws in s["groups"]]))
+        if s.get("note"):
+            parts.append(f"\n> {s['note']}")
+
+    parts.append("\n## Numeric features")
+    parts.append(md_table(["Column", "Description"], [[k, v] for k, v in NUMERIC.items()]))
+    parts.append("\n## Not model features (target, weights, ids)")
+    parts.append(md_table(["Column", "Description"], [[k, v] for k, v in NON_FEATURES.items()]))
+    parts.append("\n## Excluded from the final data")
+    parts.append(md_table(["Column", "Why"], [[k, v] for k, v in EXCLUDED.items()]))
+    parts.append("\n## Unknown share before handling")
+    parts.append(md_table(["Source column", "Unknown share", "Action"],
+                          [[k, f"{share[k]:.2%}", actions[k]] for k in share.index]))
+    KEY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    KEY_PATH.write_text("\n".join(parts) + "\n", encoding="utf-8")
+
+
+if __name__ == "__main__":
+    final, share, actions = build()
+    print("\nUnknown share per column (before handling):")
+    print(share.round(4).sort_values(ascending=False).to_string())
+    final.to_csv(OUTPUT, index=False)
+    write_key(final, share, actions)
+    print(f"\nSaved {len(final):,} rows x {final.shape[1]} columns to {OUTPUT}")
+    print(f"Wrote data key to {KEY_PATH}")
+    print(final["split"].value_counts().to_string())
