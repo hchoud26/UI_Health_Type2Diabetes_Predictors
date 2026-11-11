@@ -4,9 +4,15 @@ This project uses Behavioral Risk Factor Surveillance System (BRFSS) survey resp
 
 ## Research questions
 
-1. How well can models distinguish no diabetes, prediabetes, and diabetes? Does XGBoost improve discrimination enough to change which model we use for the primary analysis?
-2. Do associations differ across groups? We focus on high blood pressure by age group, high cholesterol by physical inactivity, and smoking status by physical inactivity.
-3. Do the main associations persist when we exclude features that may reflect existing diabetes or its complications?
+**Clinical question.** Does diabetes risk come from a simple sum of independent risk factors, or do specific combinations (for example, high BMI, high blood pressure, and low income) compound non-linearly and multiply individual risk?
+
+**Modeling question.** Can we build a model that captures complex pairwise risk interactions without becoming an uninterpretable "black box"? Specifically, can an Explainable Boosting Machine (EBM) or an interaction-augmented linear model match tree-based ensembles such as XGBoost while exposing exactly how features interact?
+
+**Primary RQ (model and methodological gap).** In a population-representative health survey (BRFSS 2011, 2013, and 2015), does explicitly modeling pairwise risk factor interactions using Explainable Boosting Machines (EBMs) significantly improve diabetes risk calibration (Brier score) and discrimination (PR-AUC) over standard additive models while maintaining clinical interpretability?
+
+**Secondary RQ 1 (metabolic synergies).** Which specific pairwise interactions (for example, BMI × Age versus HighBP × HighChol) generate the largest non-linear risk compounding according to model interaction terms and SHAP interaction matrices?
+
+**Secondary RQ 2 (socioeconomic buffering).** Does modeling pairwise feature interactions disproportionately improve the recall and precision of Type 2 diabetes predictions in high-risk, multi-comorbid individuals compared to low-risk profiles?
 
 An additive risk score provides a motivating example for testing interactions. BRFSS measures predictors and reported diabetes status in a cross-sectional survey. The target cannot establish diabetes subtype or predict who will develop diabetes in the future, and model associations cannot establish causality.
 
