@@ -1,4 +1,4 @@
-# utils/models/log_reg_UW.py
+# utils/models/log_reg_binary.py
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -8,48 +8,63 @@ from sklearn.compose import make_column_transformer
 from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
-from sklearn.metrics import classification_report, confusion_matrix
+from sklearn.metrics import (
+    classification_report,
+    confusion_matrix,
+    roc_auc_score,
+)
 
 from src.config import PROCESSED_DATA_DIR
-from src.codebook import NON_FEATURES
+from src.codebook import model_features, NON_FEATURES
 from utils.models.split import splitsFromColumn
 
+
+# Real-valued predictors only. The final dataset already contains the
+# recoded binary, ordinal, and dummy-coded categorical columns.
 NUMERIC = ["BMI", "Phys_Health_Days", "Ment_Health_Days", "Children"]
-# Target, weights, ids and the split column are never features (same set run_xgboost.py excludes).
 EXCLUDE = set(NON_FEATURES)
 
 
-def run_model_evaluation(features, target="Diabetes_012", class_weight=None, verbose=True):
+# log reg unweighted model func
+
+def run_model_evaluation(features=None, target="Diabetes_012", class_weight=None):
     """
-    Loads final_diabetes.csv, uses the shared split column, trains an unregularized
-    multinomial logistic regression, and displays results.
-    class_weight=None  -> unweighted (default, matches the section title)
-    class_weight="balanced" -> weighted variant
-    verbose=False -> train quietly (no report or confusion matrix); used by utils/models/compare_models.py
+    Fit binary logistic regression for diabetes vs no diabetes, excluding prediabetes.
+    Uses the shared split stored in final_diabetes.csv.
     """
     df = pd.read_csv(PROCESSED_DATA_DIR / "final_diabetes.csv")
 
-    # Fail loudly: silently dropping a misspelled or renamed feature would change the model unnoticed.
+    # Keep only no-diabetes and diabetes rows, drop prediabetes.
+    df = df.loc[df[target].isin([0, 2])].copy()
+    df["Diabetes_Binary"] = (df[target] == 2).astype(int)
+    binary_target = "Diabetes_Binary"
+
+    if features is None:
+        features = model_features()
+
     missing = [c for c in features if c not in df.columns]
     if missing:
-        raise ValueError(f"Not in final_diabetes.csv: {missing}")
+        raise ValueError(f"Features not found in final_diabetes.csv: {missing}")
+
     available_features = [c for c in features if c not in EXCLUDE]
-    model_df = df[available_features + [target, "split"]]
-    assert not model_df.isna().any().any(), "Final file should have no NaN in model columns"
+    model_df = df[available_features + [binary_target, "split"]]
 
-    # Train rows only, so this model sees exactly the rows XGBoost trains on; test rows are identical for all models.
+    if model_df.isna().any().any():
+        raise ValueError("Unexpected NaN in final dataset model columns")
+
     train_df, _, test_df = splitsFromColumn(model_df)
-    X_train, y_train = train_df[available_features], train_df[target].astype(int)
-    X_test, y_test = test_df[available_features], test_df[target].astype(int)
-    if verbose:
-        print(f"Train: {len(X_train):,}  Test: {len(X_test):,}")
 
-    # Scale only the real numbers. Everything else in final_diabetes.csv is already coded
-    # (0/1 pointing toward risk, 0/1/2 ordinals, or dummy columns with a fixed reference group),
-    # so it passes through untouched. Re-one-hot-encoding would pick the most common value as the
-    # reference and could flip an odds ratio's direction.
+    X_train = train_df[available_features]
+    y_train = train_df[binary_target].astype(int)
+    X_test = test_df[available_features]
+    y_test = test_df[binary_target].astype(int)
+
+    print(f"Train: {len(X_train):,}  Test: {len(X_test):,}")
+    print(f"Class counts in test: {pd.Series(y_test).value_counts().to_dict()}")
+
     numeric = [c for c in NUMERIC if c in available_features]
     passthrough = [c for c in available_features if c not in numeric]
+
     prep = make_column_transformer(
         (StandardScaler(), numeric),
         ("passthrough", passthrough),
@@ -59,9 +74,9 @@ def run_model_evaluation(features, target="Diabetes_012", class_weight=None, ver
     pipeline = Pipeline([
         ("prep", prep),
         ("log_reg", LogisticRegression(
-            C=np.inf,            # no regularization (replaces deprecated penalty=None)
+            C=np.inf,
             solver="lbfgs",
-            max_iter=300,        # raise if you see a ConvergenceWarning AND the metrics look off
+            max_iter=300,
             tol=1e-3,
             class_weight=class_weight,
             random_state=42,
@@ -69,61 +84,147 @@ def run_model_evaluation(features, target="Diabetes_012", class_weight=None, ver
     ])
 
     pipeline.fit(X_train, y_train)
-    if not verbose:
-        return pipeline, available_features
+
     y_pred = pipeline.predict(X_test)
+    y_prob = pipeline.predict_proba(X_test)[:, 1]  # probability of diabetes class
+
+    if y_test.nunique() == 2:
+        auc = roc_auc_score(y_test, y_prob)
+        print(f"\nDiabetes vs no-diabetes ROC AUC: {auc:.4f}")
+    else:
+        print("\nAUC not calculated: test set contains only one class.")
 
     report_df = pd.DataFrame(
-        classification_report(y_test, y_pred, zero_division=0, output_dict=True)
+        classification_report(
+            y_test,
+            y_pred,
+            labels=[0, 1],
+            target_names=["No diabetes", "Diabetes"],
+            zero_division=0,
+            output_dict=True,
+        )
     ).transpose().round(2)
 
     label = "Weighted" if class_weight else "Unweighted"
-    print(f"--- Multiclass Unregularized Logistic Regression Report ({label}) ---")
+    print(f"\n--- Binary Logistic Regression Report ({label}) ---")
     display(report_df)
+
     print("\n--- Confusion Matrix ---")
-    print(confusion_matrix(y_test, y_pred))
+    print(confusion_matrix(y_test, y_pred, labels=[0, 1]))
 
     return pipeline, available_features
 
-
+## odds ratio func
 def run_odds_ratio_analysis(pipeline, available_features, top_n=10):
     """
-    Converts coefficients to odds ratios and shows the top drivers of each class VERSUS class 0
-    (no diabetes). Numeric features are per 1 standard deviation; binary features are 1 vs 0
-    (1 points toward risk); 0/1/2 ordinals are per one step up; dummy columns are vs their
-    reference group (see docs/DATA_KEY.md).
+    Extracts feature coefficients, calculates Odds Ratios, and groups 
+    one-hot encoded categories back under their base feature names.
     """
     log_reg_model = pipeline.named_steps["log_reg"]
-    classes = log_reg_model.classes_
     feature_names = pipeline.named_steps["prep"].get_feature_names_out()
-    print(f"\nModel detected classes: {classes}")
+    coefs = log_reg_model.coef_[0]
 
-    log_odds_df = pd.DataFrame(
-        log_reg_model.coef_, columns=feature_names,
-        index=[f"Class {int(c)}" for c in classes],
-    ).T
-    # Unregularized multinomial coefficients are only identified up to a shift shared by all
-    # classes, so express each class relative to class 0 before exponentiating.
-    log_odds_df = log_odds_df.sub(log_odds_df["Class 0"], axis=0).drop(columns="Class 0")
-    odds_ratio_df = np.exp(log_odds_df)
+    # Map coefficients to expanded feature names
+    log_odds_class2 = pd.Series(coefs, index=feature_names)
+    ors_class2 = np.exp(log_odds_class2)
+    log_odds_class0 = -log_odds_class2
+    ors_class0 = np.exp(log_odds_class0)
 
-    for cls in odds_ratio_df.columns:
-        print(f"\n--- Top {top_n} Strongest Drivers of {cls} vs Class 0 (Odds Ratios) ---")
-        top = log_odds_df[cls].abs().sort_values(ascending=False).head(top_n).index
-        display(odds_ratio_df.loc[top, cls])
+    # Helper to get the base feature name (stripping OHE suffixes like _2.0 or _1.0)
+    def get_base_name(name):
+        # If it's a multi-class OHE feature, split on the last underscore if it matches a category pattern
+        if "_" in name:
+            base, suffix = name.rsplit("_", 1)
+            # Check if suffix looks like a category value (e.g., 1.0, 2, yes, etc.)
+            try:
+                float(suffix)
+                if base in available_features or base in [c for c in available_features]:
+                    return base
+            except ValueError:
+                pass
+        return name
 
-    n_panels = len(odds_ratio_df.columns)
-    fig, axes = plt.subplots(1, n_panels, figsize=(6 * n_panels, 8))
-    axes = np.atleast_1d(axes)
-    colors = ["skyblue", "orange", "crimson"]
-    for i, cls in enumerate(odds_ratio_df.columns):
-        top = log_odds_df[cls].abs().sort_values(ascending=False).head(15).index
-        ors = odds_ratio_df.loc[top, cls].sort_values()
-        axes[i].barh(ors.index, ors.values, color=colors[i % len(colors)])
-        axes[i].set_title(f"{cls} (top 15)")
-        axes[i].set_xlabel("Odds Ratio ($e^{\\beta}$)")
-        axes[i].axvline(x=1.0, color="grey", linestyle="--", linewidth=1)
+    # Group max absolute impact by base feature name to rank whole feature groups
+    base_features = pd.Series([get_base_name(name) for name in feature_names])
+    
+    print("\n==================================================")
+    print("   TOP FEATURE GROUPS BY MAXIMUM ABSOLUTE IMPACT")
+    print("==================================================")
 
-    plt.suptitle("Odds Ratios (Reference Line at 1.0 = No Effect)", fontsize=16)
-    plt.tight_layout(rect=[0, 0.03, 1, 0.95])
+    # Aggregate by base feature (taking the max absolute log-odds of its categories)
+    temp_df = pd.DataFrame({"base": base_features, "abs_val": log_odds_class2.abs()})
+    top_bases = temp_df.groupby("base")["abs_val"].max().sort_values(ascending=False).head(top_n).index
+
+    # Filter feature names that belong to these top base features
+    filtered_names = [name for name in feature_names if get_base_name(name) in top_bases]
+
+    # Display clean Odds Ratio tables grouped or filtered by top features
+    df_class2 = pd.DataFrame({
+        "Odds Ratio": ors_class2.loc[filtered_names]
+    }).sort_values(by="Odds Ratio", ascending=False)
+    
+    print(f"\n--- Class 2: Diabetic (Top {top_n} Feature Groups Breakdown) ---")
+    display(df_class2)
+
+    # --- Unified Grouped Comparison Chart for Top Base Features ---
+    plot_df = pd.DataFrame({
+        "Non-Diabetic (Class 0)": ors_class0.loc[filtered_names],
+        "Diabetic (Class 2)": ors_class2.loc[filtered_names]
+    }).sort_values(by="Diabetic (Class 2)", ascending=True)
+
+    fig, ax = plt.subplots(figsize=(10, max(6, len(plot_df) * 0.35)))
+    
+    y_pos = np.arange(len(plot_df))
+    bar_width = 0.35
+
+    ax.barh(y_pos - bar_width/2, plot_df["Non-Diabetic (Class 0)"], bar_width, label="Non-Diabetic (Class 0)", color="skyblue")
+    ax.barh(y_pos + bar_width/2, plot_df["Diabetic (Class 2)"], bar_width, label="Diabetic (Class 2)", color="crimson")
+
+    ax.axvline(x=1.0, color="grey", linestyle="--", linewidth=1.2, label="No Effect (1.0)")
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(plot_df.index)
+    ax.set_xlabel("Odds Ratio ($e^{\\beta}$)")
+    ax.set_title("Odds Ratios by Category (Grouped by Top Features)", fontsize=14)
+    ax.legend(loc="lower right")
+
+    plt.tight_layout()
     plt.show()
+
+
+# unweighted pruned model based on top n features from odds ratios
+
+def run_reduced_model(pipeline, available_features, top_n=10, target="Diabetes_012", class_weight=None):
+    """
+    Extracts the top N feature groups from the fitted model's odds ratio analysis, 
+    filters the dataset to those features, and evaluates a new reduced model.
+    """
+    log_reg_model = pipeline.named_steps["log_reg"]
+    feature_names = pipeline.named_steps["prep"].get_feature_names_out()
+    coefs = log_reg_model.coef_[0]
+
+    log_odds_class2 = pd.Series(coefs, index=feature_names)
+
+    # Helper to get the base feature name (stripping OHE suffixes)
+    def get_base_name(name):
+        if "_" in name:
+            base, suffix = name.rsplit("_", 1)
+            try:
+                float(suffix)
+                if base in available_features:
+                    return base
+            except ValueError:
+                pass
+        return name
+
+    # Group max absolute impact by base feature name to select top N base features
+    base_features = pd.Series([get_base_name(name) for name in feature_names])
+    temp_df = pd.DataFrame({"base": base_features, "abs_val": log_odds_class2.abs()})
+    top_bases = temp_df.groupby("base")["abs_val"].max().sort_values(ascending=False).head(top_n).index.tolist()
+
+    print(f"\n==================================================")
+    print(f"   EVALUATING REDUCED MODEL (Top {top_n} Feature Groups)")
+    print(f"==================================================")
+    print(f"Selected Features: {top_bases}\n")
+
+    # Re-run the full evaluation pipeline using ONLY the pruned top_bases features
+    return run_model_evaluation(features=top_bases, target=target, class_weight=class_weight)
