@@ -39,6 +39,7 @@ from utils.models.split import splitsFromColumn
 TARGET = "Diabetes_012"
 Y = "Diabetes_Binary"        # 1 = diabetes, 0 = no diabetes
 THRESHOLD = 0.5              # yes/no cutoff for recall / precision / F1 / accuracy
+DEFAULT_N_BOOT = 100         # bootstrap resamples; raise (e.g. 1000) for final confidence intervals
 XGB_LABELS = ["unweighted", "survey_weighted", "class_weighted", "combined_weighted"]
 
 # Like-for-like pairs: (logistic regression, XGBoost)
@@ -149,18 +150,24 @@ def plot_metric_bars(table, metrics, title):
     return ax.figure
 
 
-def bootstrap_gap(test, p_xgb, p_lr, n_boot=100, seed=42):
+def bootstrap_gap(test, p_xgb, p_lr, n_boot=DEFAULT_N_BOOT, seed=42, weighted=False):
     """First model minus second model (XGBoost minus log reg here; also used for interactions minus main
     effects) for ROC AUC, PR-AUC and Brier over bootstrap resamples of the test rows (sample).
     Positive AUC / PR-AUC gap = first model better. NEGATIVE Brier gap = first model better (lower is better).
-    If the 95% interval excludes 0 the gap is real; whether it is big enough to matter is a separate call."""
+    If the 95% interval excludes 0 the gap is real; whether it is big enough to matter is a separate call.
+    Both models are scored on the same resampled people in every draw.
+    weighted=True: people are resampled with probability proportional to Survey_Weight, and the metrics are
+    then computed unweighted on that resample (a population view of the gap)."""
     y = test[Y].to_numpy(dtype=int)
     rng = np.random.default_rng(seed)
     n = len(y)
+    if weighted:
+        w = test["Survey_Weight"].to_numpy(dtype=float)
+        prob = w / w.sum()
     metrics = {"roc_auc": roc_auc_score, "pr_auc": average_precision_score, "brier": brier_score_loss}
     gaps = {m: [] for m in metrics}
     for _ in range(n_boot):
-        idx = rng.integers(0, n, n)
+        idx = rng.choice(n, size=n, replace=True, p=prob) if weighted else rng.integers(0, n, n)
         for m, fn in metrics.items():
             gaps[m].append(fn(y[idx], p_xgb[idx]) - fn(y[idx], p_lr[idx]))
     rows = {}
@@ -179,11 +186,22 @@ INTERACTIONS = [("BMI", "High_BP"), ("Age_Group", "High_BP"), ("BMI", "Age_Group
                 ("High_BP", "High_Chol"), ("High_Chol", "Phys_Inactive"), ("Smoker_Status", "Phys_Inactive")]
 
 
-def add_interactions(X, pairs):
-    """Copy of X with one product column 'A x B' per pair."""
+def add_interactions(X, pairs, center=False, means=None):
+    """Copy of X with one product column 'A x B' per pair.
+    Uncentered products (the default) make each main-effect odds ratio mean "the effect when the other
+    factor is 0" (e.g. the BMI effect in the youngest age group), not an average effect.
+    center=True: subtract each factor's TRAINING-set mean before multiplying, so main effects mean "the
+    effect at the other factor's average". Pass `means` (a Series of training means) when X is val/test rows;
+    if omitted, the means are taken from X itself, which is only right when X is the training rows.
+    Only the product columns change; the main-effect columns stay as they are."""
     X = X.copy()
+    if center and means is None:
+        means = X[sorted({f for pair in pairs for f in pair})].mean()
     for a, b in pairs:
-        X[f"{a} x {b}"] = X[a] * X[b]
+        if center:
+            X[f"{a} x {b}"] = (X[a] - means[a]) * (X[b] - means[b])
+        else:
+            X[f"{a} x {b}"] = X[a] * X[b]
     return X
 
 
@@ -197,8 +215,11 @@ def load_binary_split(split):
 
 
 def fit_logreg(train, pairs=(), class_weight=None):
-    """Unpenalized binary log reg (same settings as log_reg_UW) on main effects plus optional interaction pairs.
-    Every column is standardized; this only helps the solver and does not change predictions."""
+    """Unpenalized binary log reg (C=inf, lbfgs, random_state=42) on main effects plus optional interaction pairs.
+    Differs from log_reg_UW: EVERY column (including 0/1, ordinal, dummy and product columns) is standardized,
+    not only the 4 numeric ones, and the solver runs longer (max_iter=1000, tol=1e-4 vs 300 and 1e-3).
+    Without a penalty, scaling does not change predictions; the tighter solver settings can move the
+    results in the last decimal places relative to log_reg_UW."""
     features = [c for c in model_features() if c not in set(NON_FEATURES)]
     X = add_interactions(train[features], pairs)
     model = make_pipeline(StandardScaler(), LogisticRegression(
@@ -216,7 +237,7 @@ def predict_logreg(model, rows):
 def likelihood_ratio_test(main_model, inter_model, train):
     """Do the interaction terms improve the TRAINING fit more than chance? (nested models, unweighted only)
     LR statistic = 2 * (logL_inter - logL_main), chi-square with df = number of added terms.
-    With ~400k rows tiny effects come out significant, so read this next to the test-set gaps."""
+    With ~488k training rows tiny effects come out significant, so read this next to the test-set gaps."""
     y = train[Y].to_numpy(dtype=int)
     ll = {name: -log_loss(y, predict_logreg(m, train), normalize=False)
           for name, m in [("main", main_model), ("inter", inter_model)]}
@@ -232,15 +253,32 @@ def interaction_odds_ratios(model):
     return np.exp(coefs[[n for n in names if " x " in n]]).rename("OR per 1 SD").to_frame()
 
 
-def drop_one_interaction(train, test, pairs=INTERACTIONS, n_boot=100):
+def drop_one_interaction(train, test, pairs=INTERACTIONS, eval_split="test"):
     """Which single pair carries the gain? Refit without each pair; AUC / PR-AUC lost vs the full set (sample).
-    Positive 'auc_lost' = that pair helps."""
-    y = test[Y].to_numpy(dtype=int)
-    p_full = predict_logreg(fit_logreg(train, pairs), test)
+    Positive 'auc_lost' = that pair helps.
+    eval_split="test" scores on the `test` rows passed in. eval_split="val" ignores `test` and scores on the
+    shared validation rows instead, so pairs can be ranked without looking at the test set."""
+    rows_eval = test if eval_split == "test" else load_binary_split(eval_split)
+    y = rows_eval[Y].to_numpy(dtype=int)
+    p_full = predict_logreg(fit_logreg(train, pairs), rows_eval)
     full = {"roc_auc": roc_auc_score(y, p_full), "pr_auc": average_precision_score(y, p_full)}
     rows = {}
     for pair in pairs:
-        p = predict_logreg(fit_logreg(train, [q for q in pairs if q != pair]), test)
+        p = predict_logreg(fit_logreg(train, [q for q in pairs if q != pair]), rows_eval)
         rows[f"{pair[0]} x {pair[1]}"] = {"auc_lost": full["roc_auc"] - roc_auc_score(y, p),
                                           "pr_auc_lost": full["pr_auc"] - average_precision_score(y, p)}
     return pd.DataFrame(rows).T.sort_values("auc_lost", ascending=False)
+
+
+def save_test_predictions(test, probas, name="comparison_binary"):
+    """Write results/<name>/test_predictions.csv: one row per test person with row_id (the row's index in
+    final_diabetes.csv), SURVEY_YEAR, Survey_Weight, Diabetes_012, Diabetes_Binary and one p_<model> column
+    (P(diabetes)) per entry in `probas`. row_id is only stable while everyone uses the same final_diabetes.csv."""
+    out = test[["SURVEY_YEAR", "Survey_Weight", TARGET, Y]].copy()
+    out.insert(0, "row_id", test.index)
+    for model, p in probas.items():
+        out[f"p_{model}"] = p
+    path = RESULTS_DIR / name / "test_predictions.csv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    out.to_csv(path, index=False)
+    return path
