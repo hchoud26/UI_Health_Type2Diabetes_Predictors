@@ -78,7 +78,7 @@ def run_balanced_model_evaluation(features=None, target="Diabetes_012", class_we
             solver="lbfgs",
             max_iter=300,
             tol=1e-3,
-            class_weight=class_weight,
+            class_weight= "balanced",
             random_state=42,
         )),
     ])
@@ -184,7 +184,7 @@ def run_balanced_odds_ratio_analysis(pipeline, available_features, top_n=10):
 
 #reduced balanced log reg model with found top n features
 
-def run_balanced_reduced_model(pipeline, available_features, top_n=10, target="Diabetes_012", class_weight=None):
+def run_balanced_reduced_model(pipeline, available_features, top_n=10, target="Diabetes_012", class_weight="balanced"):
     """
     Extracts the top N feature groups from the fitted model's odds ratio analysis, 
     filters the dataset to those features, and evaluates a new reduced model.
