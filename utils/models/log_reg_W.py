@@ -219,3 +219,73 @@ def run_balanced_reduced_model(pipeline, available_features, top_n=10, target="D
 
     # Re-run the full evaluation pipeline using ONLY the pruned top_bases features
     return run_balanced_model_evaluation(features=top_bases, target=target, class_weight= "balanced")
+
+
+
+# odds ratios for all features of weighted modl
+def run_balanced_full_odds_ratio_analysis(pipeline, available_features, top_n=36):
+    """
+    Extracts feature coefficients from the weighted model, calculates Odds Ratios, 
+    and groups one-hot encoded categories back under their base feature names.
+    """
+    log_reg_model = pipeline.named_steps["log_reg"]
+    feature_names = pipeline.named_steps["prep"].get_feature_names_out()
+    coefs = log_reg_model.coef_[0]
+
+    log_odds_class2 = pd.Series(coefs, index=feature_names)
+    ors_class2 = np.exp(log_odds_class2)
+    log_odds_class0 = -log_odds_class2
+    ors_class0 = np.exp(log_odds_class0)
+
+    def get_base_name(name):
+        if "_" in name:
+            base, suffix = name.rsplit("_", 1)
+            try:
+                float(suffix)
+                if base in available_features:
+                    return base
+            except ValueError:
+                pass
+        return name
+
+    base_features = pd.Series([get_base_name(name) for name in feature_names])
+    
+    print("\n==================================================")
+    print("   TOP WEIGHTED FEATURE GROUPS BY MAX ABSOLUTE IMPACT")
+    print("==================================================")
+
+    temp_df = pd.DataFrame({"base": base_features, "abs_val": log_odds_class2.abs()})
+    top_bases = temp_df.groupby("base")["abs_val"].max().sort_values(ascending=False).head(top_n).index.tolist()
+
+    filtered_names = [name for name in feature_names if get_base_name(name) in top_bases]
+
+    df_class2 = pd.DataFrame({
+        "Odds Ratio": ors_class2.loc[filtered_names]
+    }).sort_values(by="Odds Ratio", ascending=False)
+    
+    print(f"\n--- Weighted Class 2: Diabetic (Top {top_n} Feature Groups Breakdown) ---")
+    display(df_class2)
+
+    # --- Unified Grouped Comparison Chart for Weighted Model ---
+    plot_df = pd.DataFrame({
+        "Non-Diabetic (Class 0)": ors_class0.loc[filtered_names],
+        "Diabetic (Class 2)": ors_class2.loc[filtered_names]
+    }).sort_values(by="Diabetic (Class 2)", ascending=True)
+
+    fig, ax = plt.subplots(figsize=(10, max(6, len(plot_df) * 0.35)))
+    
+    y_pos = np.arange(len(plot_df))
+    bar_width = 0.35
+
+    ax.barh(y_pos - bar_width/2, plot_df["Non-Diabetic (Class 0)"], bar_width, label="Non-Diabetic (Class 0)", color="skyblue")
+    ax.barh(y_pos + bar_width/2, plot_df["Diabetic (Class 2)"], bar_width, label="Diabetic (Class 2)", color="crimson")
+
+    ax.axvline(x=1.0, color="grey", linestyle="--", linewidth=1.2, label="No Effect (1.0)")
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(plot_df.index)
+    ax.set_xlabel("Odds Ratio ($e^{\\beta}$)")
+    ax.set_title("Weighted Odds Ratios by Category (Grouped by Top Features)", fontsize=14)
+    ax.legend(loc="lower right")
+
+    plt.tight_layout()
+    plt.show()

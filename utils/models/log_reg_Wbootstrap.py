@@ -141,3 +141,69 @@ def plot_bootstrap_odds_ratios(inference_df, top_n=None):
     plt.grid(axis='x', linestyle=':', alpha=0.6)
     plt.tight_layout()
     plt.show()
+
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+
+def plot_bootstrap_odds_ratios_by_magnitude_linear(inference_df, top_n=15):
+  """Generates a forest plot showing the top N features ranked by
+
+  their magnitude (distance from center at OR = 1.0), plotted on a
+  standard linear scale using the original Odds Ratio values.
+  """
+  plot_df = inference_df.copy()
+
+  # 1. Calculate distance from center using log-odds to correctly rank magnitude
+  plot_df['Distance'] = np.abs(np.log(plot_df['Odds Ratio']))
+
+  # 2. Sort by magnitude descending, then take the top N
+  plot_df = plot_df.sort_values(by='Distance', ascending=False)
+  if top_n:
+    plot_df = plot_df.head(top_n)
+
+  # 3. Sort ascending so the largest magnitude lands at the top of the horizontal chart
+  plot_df = plot_df.sort_values(by='Distance', ascending=True)
+
+  plt.figure(figsize=(10, max(6, len(plot_df) * 0.35)))
+
+  # Calculate error bar deltas for matplotlib using original OR values
+  y_pos = np.arange(len(plot_df))
+  err_lower = plot_df['Odds Ratio'] - plot_df['95% CI Lower']
+  err_upper = plot_df['95% CI Upper'] - plot_df['Odds Ratio']
+  asymmetric_err = [err_lower, err_upper]
+
+  plt.errorbar(
+      plot_df['Odds Ratio'],
+      y_pos,
+      xerr=asymmetric_err,
+      fmt='o',
+      color='firebrick',
+      ecolor='gray',
+      elinewidth=1.5,
+      capsize=3,
+  )
+
+  # Reference line at OR = 1.0 (Null effect center)
+  plt.axvline(x=1.0, color='black', linestyle='--', linewidth=1, alpha=0.7)
+
+  # Explicitly using linear scale (default, but stated clearly)
+  plt.xscale('linear')
+
+  plt.yticks(y_pos, plot_df['Feature'])
+  plt.xlabel(
+      'Odds Ratio (Linear Scale, 95% Confidence Interval)',
+      fontsize=11,
+      fontweight='bold',
+  )
+  plt.title(
+      f'Top {top_n} Odds Ratios Ranked by Magnitude (Linear Scale)',
+      fontsize=13,
+      fontweight='bold',
+      pad=15,
+  )
+  plt.grid(axis='x', linestyle=':', alpha=0.6)
+  plt.tight_layout()
+  plt.show()

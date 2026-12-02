@@ -1,34 +1,38 @@
-"""Majority-class baseline for Diabetes_012 (0 = no diabetes, 1 = prediabetes, 2 = diabetes)."""
-import sys
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # repo root
+"""Binary diabetes-rate baseline, evaluated like the binary model comparison."""
+import numpy as np
 
-import pandas as pd
-from sklearn.dummy import DummyClassifier
-from sklearn.metrics import accuracy_score, recall_score
+from utils.models import compare_models_binary as cm
 
-from src.config import PROCESSED_DATA_DIR
-from utils.models.split import splitsFromColumn
+# Shared binary cohort: diabetes (1) vs no diabetes (0); prediabetes excluded.
+train = cm.load_binary_split("train")
+test = cm.load_test()
 
-TARGET = "Diabetes_012"
+y_train = train[cm.Y].to_numpy(dtype=int)
 
-df = pd.read_csv(PROCESSED_DATA_DIR / "final_diabetes.csv", low_memory=False)
-df = df.dropna(subset=[TARGET])
-print("Class shares:")
-print(df[TARGET].astype(int).value_counts(normalize=True).sort_index().round(4))
+# Give everyone the training-set diabetes rate as their predicted risk.
+training_diabetes_rate = y_train.mean()
+baseline_probabilities = np.full(len(test), training_diabetes_rate)
 
-# Same shared split every other model uses (assigned in final_data.py)
-train_df, _, test_df = splitsFromColumn(df)
+# Uses the same metrics and evaluation weights as the comparison notebook.
+sample, survey_weighted = cm.compare(
+    test,
+    {"Baseline (training rate)": baseline_probabilities},
+)
 
-# The baseline ignores the features, so any columns work as X
-cols = ["BMI", "Age_Group"]
-X_train, y_train = train_df[cols], train_df[TARGET].astype(int)
-X_test, y_test = test_df[cols], test_df[TARGET].astype(int)
+cols = [
+    "roc_auc",
+    "pr_auc",
+    "brier",
+    "recall",
+    "precision",
+    "f1",
+    "accuracy",
+    "mean_predicted_risk",
+]
 
-baseline = DummyClassifier(strategy="most_frequent").fit(X_train, y_train)
-guess = baseline.predict(X_test)
+print(f"Training diabetes rate: {training_diabetes_rate:.4f}")
+print("\nSAMPLE (each test respondent counts equally)")
+print(sample[cols].round(4).to_string())
 
-print(f"\nTest rows: {len(y_test):,}")
-print("Accuracy:", round(accuracy_score(y_test, guess), 3))
-print("Recall per class [no, pre, diabetes]:",
-      recall_score(y_test, guess, average=None, labels=[0, 1, 2]).round(3))
+print("\nSURVEY-WEIGHTED (BRFSS survey weights)")
+print(survey_weighted[cols].round(4).to_string())
